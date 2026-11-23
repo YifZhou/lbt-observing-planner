@@ -3,17 +3,17 @@
 Local server for the LBT observing planner.
 
 Usage:
-  python3 lbt_observer_app/server.py --port 8765
+  python3 lbt_observer_app/server.py --run 2026b-run01 --port 8765
 
-The server uses only the Python standard library. It serves the static UI,
-builds an initial state from the local workbook/readme/scraper files, and
-persists observer notes/statuses in lbt_observer_app/data/state.json.
+The server uses only the Python standard library. It serves the static UI and
+loads each run's scraper files, readmes, and observer state.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import errno
 import hashlib
 import json
 import math
@@ -23,10 +23,12 @@ import subprocess
 import sys
 import time
 import zipfile
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import RLock
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 from xml.etree import ElementTree as ET
@@ -35,13 +37,50 @@ from xml.etree import ElementTree as ET
 APP_DIR = Path(__file__).resolve().parent
 ROOT = APP_DIR.parent
 STATIC_DIR = APP_DIR / "static"
-DATA_DIR = APP_DIR / "data"
+DATA_ROOT = APP_DIR / "data"
+DATA_DIR = DATA_ROOT
 STATE_FILE = DATA_DIR / "state.json"
+RUN_NAME: str | None = None
+STATE_LOCK = RLock()
 WORKBOOK = ROOT / "Whittle_LBTO_Planner_Nov13_2025.xlsx"
 SCRAPER = ROOT / "lbt_selenium_extractor.py"
 
 INSTRUMENT_SHEETS = {"SHARK-V", "MODS", "LUCI", "LBC", "PEPSI", "PEPSI BHB", "PEPSI (2)", "PEPSI Nov 16", "P-POL"}
 INSTRUMENT_ORDER = ["MODS", "SHARK-V", "LUCI", "LBC", "PEPSI", "P-POL"]
+
+
+def observations_dir() -> Path:
+    return DATA_DIR if RUN_NAME else ROOT
+
+
+def run_name(value: str) -> str:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", value):
+        raise argparse.ArgumentTypeError(
+            "run names must start with a lowercase letter or digit and contain up to 40 lowercase letters, digits, hyphens, or underscores"
+        )
+    return value
+
+
+@contextmanager
+def lock_named_run():
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    # Keep the same lock file across launches. The OS releases the lock when the server exits.
+    with (DATA_DIR / ".planner.lock").open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+            raise SystemExit(f"Run {RUN_NAME!r} is already open in another planner server.") from exc
+        yield
 
 
 def utc_stamp() -> str:
@@ -325,7 +364,7 @@ def parse_readme(path: Path) -> dict[str, Any]:
     return {
         "id": rid,
         "filename": path.name,
-        "path": str(path.relative_to(ROOT)),
+        "path": str(path.relative_to(observations_dir())),
         "projectId": project,
         "title": title,
         "instrument": instrument,
@@ -475,7 +514,8 @@ def normalize_target_key(value: Any) -> str:
 
 def read_readmes() -> list[dict[str, Any]]:
     files: list[Path] = []
-    for directory in [ROOT / "Example_Readmes", *ROOT.glob("readme_files_*")]:
+    root = observations_dir()
+    for directory in [root / "Example_Readmes", *root.glob("readme_files_*")]:
         if directory.exists() and directory.is_dir():
             files.extend(sorted(directory.glob("*.readme")))
             files.extend(sorted(directory.glob("*.txt")))
@@ -518,7 +558,8 @@ def source_rank(value: Any) -> tuple[int, str]:
 
 def read_targets_from_scraper_files() -> list[dict[str, Any]]:
     targets: list[dict[str, Any]] = []
-    for path in sorted(ROOT.glob("lbt_targets_*.json")):
+    root = observations_dir()
+    for path in sorted(root.glob("lbt_targets_*.json")):
         try:
             data = json.loads(path.read_text())
         except json.JSONDecodeError:
@@ -526,7 +567,7 @@ def read_targets_from_scraper_files() -> list[dict[str, Any]]:
         for instrument, rows in (data.get("targets_by_instrument") or {}).items():
             for row in rows:
                 targets.append(scraper_row_to_target(row, instrument, f"json:{path.name}"))
-    for path in sorted(ROOT.glob("lbt_targets_*_*.csv")):
+    for path in sorted(root.glob("lbt_targets_*_*.csv")):
         instrument = path.stem.split("_")[-1].upper()
         with path.open(newline="", encoding="utf-8", errors="replace") as fh:
             for row in csv.DictReader(fh):
@@ -643,7 +684,18 @@ def merge_targets(*groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 by_key[key] = merge_target_records(current, target)
             else:
                 by_key[key] = merge_target_records(target, current)
-    return list(by_key.values())
+    targets = []
+    used_ids = set()
+    for key, target in by_key.items():
+        target_id = target.get("id")
+        if not target_id or target_id in used_ids:
+            target_id = stable_id("target", *key)
+            while target_id in used_ids:
+                target_id = stable_id(target_id, *key)
+            target = {**target, "id": target_id}
+        used_ids.add(target_id)
+        targets.append(target)
+    return targets
 
 
 def should_replace_target(current: dict[str, Any], candidate: dict[str, Any]) -> bool:
@@ -652,6 +704,8 @@ def should_replace_target(current: dict[str, Any], candidate: dict[str, Any]) ->
 
 def target_source_rank(value: Any) -> tuple[str, int, str]:
     text = str(value or "")
+    if text == "manual":
+        return ("99999999", 0, text)
     m = re.search(r"(\d{4})_(\d{2})_(\d{2})", text)
     date_rank = "".join(m.groups()) if m else ""
     if text.startswith("json:"):
@@ -691,6 +745,48 @@ def target_identity(target: dict[str, Any]) -> tuple[str, ...]:
         str(round(float(ra) if ra is not None else -999.0, 2)),
         str(round(float(dec) if dec is not None else -999.0, 2)),
     )
+
+
+def sequence_target_id(entry: Any) -> str:
+    if isinstance(entry, str):
+        return entry
+    if isinstance(entry, dict) and entry.get("type") != "overhead":
+        target_id = entry.get("targetId") or entry.get("id")
+        return target_id if isinstance(target_id, str) else ""
+    return ""
+
+
+def remap_target_references(state: dict[str, Any], old_targets: list[dict[str, Any]]) -> None:
+    targets_by_key = {target_identity(t): t["id"] for t in state["targets"]}
+    target_ids = set(targets_by_key.values())
+    id_map = {}
+    for target in old_targets:
+        if target.get("id"):
+            id_map.setdefault(target["id"], targets_by_key.get(target_identity(target), ""))
+    seen = set()
+    sequence = []
+    for entry in state.get("sequence") or []:
+        if isinstance(entry, dict) and entry.get("type") == "overhead":
+            minutes = safe_float(entry.get("minutes"))
+            if not minutes or not math.isfinite(minutes):
+                minutes = 30
+            overhead = {"type": "overhead", "minutes": max(1, minutes)}
+            if isinstance(entry.get("id"), str) and entry["id"]:
+                overhead["id"] = entry["id"]
+            sequence.append(overhead)
+            continue
+        old_id = sequence_target_id(entry)
+        target_id = id_map.get(old_id, old_id)
+        if target_id in target_ids and target_id not in seen:
+            sequence.append(target_id)
+            seen.add(target_id)
+    state["sequence"] = sequence
+    state["meta"] = state.get("meta") or {}
+    meta = state["meta"]
+    selected = meta.get("selectedTargetId")
+    if isinstance(selected, str):
+        selected = id_map.get(selected, selected)
+        meta["selectedTargetId"] = selected if selected in target_ids else ""
 
 
 def readme_identity(readme: dict[str, Any]) -> tuple[str, str]:
@@ -735,20 +831,26 @@ def carry_observer_state(new_state: dict[str, Any], old_state: dict[str, Any]) -
     new_meta = new_state.setdefault("meta", {})
     for key in [
         "date", "timezone", "selectedLocalTime", "activeInstrument", "activeView",
-        "sortKey", "sortDir", "atm", "activeReadmeId",
+        "sortKey", "sortDir", "atm", "activeReadmeId", "altitudeMode",
+        "sequenceStartUtc", "selectedTargetId",
     ]:
         if key in old_meta:
             new_meta[key] = old_meta[key]
 
-    old_targets_by_id = {t.get("id"): t for t in old_state.get("targets", []) if t.get("id")}
-    old_targets_by_key = {target_identity(t): t for t in old_state.get("targets", [])}
-    id_map: dict[str, str] = {}
-    for target in new_state.get("targets", []):
-        old = old_targets_by_id.get(target.get("id")) or old_targets_by_key.get(target_identity(target))
+    old_targets = old_state.get("targets", [])
+    old_targets_by_key = {target_identity(t): t for t in old_targets}
+    fresh_keys = {target_identity(t) for t in new_state["targets"]}
+    queued_ids = {sequence_target_id(entry) for entry in old_state.get("sequence") or []}
+    retained_targets = [
+        t for t in old_targets
+        if t.get("source") == "manual"
+        or (target_identity(t) not in fresh_keys
+            and (str(t.get("source", "")).startswith("browser-") or t.get("id") in queued_ids))
+    ]
+    for target in new_state["targets"]:
+        old = old_targets_by_key.get(target_identity(target))
         if not old:
             continue
-        if old.get("id") and target.get("id"):
-            id_map[old["id"]] = target["id"]
         for key in ["status", "notes", "observedAt", "manualOrder", "readmeId", "prioritySource"]:
             if key in old and old.get(key) not in (None, ""):
                 target[key] = old[key]
@@ -758,14 +860,9 @@ def carry_observer_state(new_state: dict[str, Any], old_state: dict[str, Any]) -
             else:
                 target["priority"] = old["priority"]
 
-    old_sequence = old_state.get("sequence") or []
-    new_target_ids = {t.get("id") for t in new_state.get("targets", [])}
-    new_sequence = []
-    for old_id in old_sequence:
-        new_id = id_map.get(old_id, old_id)
-        if new_id in new_target_ids and new_id not in new_sequence:
-            new_sequence.append(new_id)
-    new_state["sequence"] = new_sequence
+    new_state["targets"] = merge_targets(new_state["targets"], retained_targets)
+    new_state["sequence"] = old_state.get("sequence") or []
+    remap_target_references(new_state, old_targets)
 
     old_readmes_by_id = {r.get("id"): r for r in old_state.get("readmes", []) if r.get("id")}
     old_readmes_by_key = {readme_identity(r): r for r in old_state.get("readmes", [])}
@@ -791,42 +888,65 @@ def carry_observer_state(new_state: dict[str, Any], old_state: dict[str, Any]) -
 
 
 def load_state() -> dict[str, Any]:
-    if STATE_FILE.exists():
-        try:
-            state = json.loads(STATE_FILE.read_text())
-            before = len(state.get("targets", []))
-            state["targets"] = merge_targets(state.get("targets", []))
-            if len(state.get("targets", [])) != before:
-                save_state(state)
-            return state
-        except json.JSONDecodeError:
-            pass
-    state = build_initial_state()
-    save_state(state)
-    return state
+    with STATE_LOCK:
+        if STATE_FILE.exists():
+            try:
+                state = json.loads(STATE_FILE.read_text())
+                targets = state.get("targets", [])
+                keys = {target_identity(t) for t in targets}
+                ids = {t.get("id") for t in targets if t.get("id")}
+                if len(keys) != len(targets) or len(ids) != len(targets):
+                    save_state(state)
+                return state
+            except json.JSONDecodeError:
+                pass
+        state = build_initial_state()
+        save_state(state)
+        return state
 
 
 def save_state(state: dict[str, Any]) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    state["targets"] = merge_targets(state.get("targets", []))
-    target_ids = {t.get("id") for t in state.get("targets", [])}
-    state["sequence"] = [tid for tid in state.get("sequence", []) if tid in target_ids]
-    state["updatedAt"] = utc_stamp()
-    tmp = STATE_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-    tmp.replace(STATE_FILE)
+    with STATE_LOCK:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        state.pop("runName", None)
+        targets = state.get("targets", [])
+        state["targets"] = merge_targets(targets)
+        remap_target_references(state, targets)
+        state["updatedAt"] = utc_stamp()
+        tmp = STATE_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        tmp.replace(STATE_FILE)
+
+
+def state_revision(state: dict[str, Any]) -> int:
+    return state.get("revision", 0)
+
+
+def revision_matches(expected: str | None, state: dict[str, Any]) -> bool:
+    return expected is None or expected == str(state_revision(state))
+
+
+def refresh_state(expected_revision: str | None = None) -> dict[str, Any] | None:
+    state = build_initial_state()
+    with STATE_LOCK:
+        old_state = load_state()
+        if not revision_matches(expected_revision, old_state):
+            return None
+        carry_observer_state(state, old_state)
+        state["revision"] = state_revision(old_state) + 1
+        save_state(state)
+    return state
 
 
 class Handler(SimpleHTTPRequestHandler):
     server_version = "LBTPlanner/0.1"
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, directory=str(STATIC_DIR), **kwargs)
+
     def translate_path(self, path: str) -> str:
-        parsed = urlparse(path)
-        if parsed.path == "/":
-            return str(STATIC_DIR / "index.html")
-        if parsed.path.startswith("/static/"):
-            return str(STATIC_DIR / parsed.path.removeprefix("/static/"))
-        return str(STATIC_DIR / parsed.path.lstrip("/"))
+        path = urlparse(path).path
+        return super().translate_path("/index.html" if path == "/" else path.removeprefix("/static/"))
 
     def end_headers(self) -> None:
         self.send_header("Cache-Control", "no-store")
@@ -846,28 +966,53 @@ class Handler(SimpleHTTPRequestHandler):
             return {}
         return json.loads(self.rfile.read(length).decode("utf-8"))
 
+    def require_active_run(self) -> bool:
+        requested = self.headers.get("X-LBT-Run")
+        if requested == (RUN_NAME or "-") or (RUN_NAME is None and requested is None):
+            return True
+        self.send_json(
+            {"ok": False, "error": "The server switched observing runs. Export any unsaved edits before reloading."},
+            HTTPStatus.PRECONDITION_FAILED,
+        )
+        return False
+
+    def send_state_conflict(self) -> None:
+        self.send_json({"ok": False, "error": "Another planner tab updated the run."}, HTTPStatus.CONFLICT)
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path == "/api/state":
-            self.send_json(load_state())
+            self.send_json({**load_state(), "runName": RUN_NAME})
             return
         if parsed.path == "/api/rebuild":
-            old_state = load_state()
-            state = build_initial_state()
-            state = carry_observer_state(state, old_state)
-            save_state(state)
-            self.send_json(state)
+            if not self.require_active_run():
+                return
+            state = refresh_state(self.headers.get("X-LBT-State-Revision"))
+            if state is None:
+                self.send_state_conflict()
+            else:
+                self.send_json({**state, "runName": RUN_NAME})
             return
         return super().do_GET()
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path == "/api/state":
+            if not self.require_active_run():
+                return
             state = self.read_json()
-            save_state(state)
-            self.send_json({"ok": True, "updatedAt": state["updatedAt"]})
+            with STATE_LOCK:
+                old_state = load_state()
+                if not revision_matches(self.headers.get("X-LBT-State-Revision"), old_state):
+                    self.send_state_conflict()
+                    return
+                state["revision"] = state_revision(old_state) + 1
+                save_state(state)
+            self.send_json({"ok": True, "updatedAt": state["updatedAt"], "revision": state["revision"]})
             return
         if parsed.path == "/api/run-scraper":
+            if not self.require_active_run():
+                return
             payload = self.read_json()
             date = str(payload.get("date") or "").strip()
             if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
@@ -879,7 +1024,7 @@ class Handler(SimpleHTTPRequestHandler):
             try:
                 result = subprocess.run(
                     [sys.executable, str(SCRAPER), date],
-                    cwd=str(ROOT),
+                    cwd=observations_dir(),
                     capture_output=True,
                     text=True,
                     timeout=600,
@@ -887,30 +1032,39 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
-            old_state = load_state()
-            state = build_initial_state()
-            state = carry_observer_state(state, old_state)
-            save_state(state)
-            self.send_json({
+            response = {
                 "ok": result.returncode == 0,
                 "returncode": result.returncode,
                 "stdout": result.stdout[-12000:],
                 "stderr": result.stderr[-12000:],
-                "state": state,
-            })
+            }
+            if payload.get("refresh") is not False:
+                state = refresh_state()
+                if state is not None:
+                    response["state"] = {**state, "runName": RUN_NAME}
+            self.send_json(response)
             return
         self.send_json({"ok": False, "error": "Unknown endpoint"}, HTTPStatus.NOT_FOUND)
 
 
 def main() -> None:
+    global RUN_NAME, DATA_DIR, STATE_FILE
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--run", metavar="NAME", type=run_name, help="create or resume a named observing run")
     args = parser.parse_args()
-    DATA_DIR.mkdir(exist_ok=True)
-    load_state()
-    httpd = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    print(f"LBT observing planner: http://127.0.0.1:{args.port}")
-    httpd.serve_forever()
+    RUN_NAME = args.run
+    DATA_DIR = DATA_ROOT / "runs" / RUN_NAME if RUN_NAME else DATA_ROOT
+    STATE_FILE = DATA_DIR / "state.json"
+
+    run_lock = lock_named_run() if RUN_NAME else nullcontext()
+    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as httpd, run_lock:
+        load_state()
+        print(f"LBT observing planner: http://127.0.0.1:{httpd.server_port}", flush=True)
+        if RUN_NAME:
+            print(f"Run {RUN_NAME}: {DATA_DIR}", flush=True)
+        httpd.serve_forever()
 
 
 if __name__ == "__main__":

@@ -69,32 +69,24 @@ On locked-down machines, offline systems, or managed observatory computers, you 
 
 ## Run Locally
 
-From the repository root:
+Choose a run name and start the server from the repository root.
 
 ```bash
-python3 lbt_observer_app/server.py --port 8765
+python3 lbt_observer_app/server.py --run 2026b-run01 --port 8765
 ```
 
-Then open:
+Open [the planner](http://127.0.0.1:8765/), set the first observing date, and click **Update from OSURC**. The browser shows the active run next to the save status.
 
-```text
-http://127.0.0.1:8765/
-```
+Each named run stores its state, target files, and downloaded readmes in `lbt_observer_app/data/runs/<name>/`. Git ignores these folders. Use the same name to resume a run, or a fresh name to start another run from the same checkout. Run names start with a lowercase letter or digit and can contain up to 40 lowercase letters, digits, hyphens, or underscores.
 
-The app writes local state to:
-
-```text
-lbt_observer_app/data/state.json
-```
-
-That file is intentionally not tracked by git.
+If a server is already running on that port, stop it with `Ctrl+C`, then start the chosen run and reload the browser. Each named run can be open in one server at a time. Launching without `--run` opens the legacy workspace, which stores state in `lbt_observer_app/data/state.json` and reads scraper outputs from the repository root.
 
 ## Typical Workflow
 
 1. Start the local server.
 2. Open the app in a browser.
 3. Click **Update from OSURC** to run the scraper for the selected date.
-4. Use **Refresh local files** if target/readme files were generated outside the app.
+4. For files generated outside the app, place them in the active run's data folder and click **Refresh local files**.
 5. Select an instrument.
 6. Review targets, warnings, altitude curves, sky locations, and readmes.
 7. Add targets to the sequence.

@@ -1,11 +1,17 @@
 const LBT = { latDeg: 32.7013, lonDeg: -109.8891 };
 const els = {};
 let state = null;
+let runName = "";
 let selectedId = "";
 let metricsCache = new Map();
 let nightSampleCache = new Map();
 let targetTrackCache = new Map();
+const dateFormatters = new Map();
+const solarEventCache = new Map();
+let renderedTableRows = [];
 let saveTimer = null;
+let saveQueue = Promise.resolve();
+let refreshTask = null;
 let draggedTargetId = "";
 let draggedSequenceIndex = -1;
 let sliderFrame = 0;
@@ -59,22 +65,29 @@ document.addEventListener("DOMContentLoaded", async () => {
 
 async function loadState() {
   const res = await fetch("/api/state");
-  state = await res.json();
-  state.targets ||= [];
-  state.readmes ||= [];
-  state.sequence ||= [];
+  const data = await res.json();
+  runName = data.runName || "";
+  applyState(data);
+}
+
+function applyState(data) {
+  state = data;
   state.meta ||= {};
+  state.readmes ||= [];
   state.readmeNotes ||= {};
+  state.sequence ||= [];
+  selectedId = state.meta.selectedTargetId || "";
+  mergeImportedTargets(state.targets || [], []);
+  setStateStamp(`Saved state: ${state.updatedAt || "not yet saved"}`);
   applyDefaults();
 }
 
 function applyDefaults() {
   const now = new Date();
-  state.targets = mergeByIdentity(state.targets || []);
-  state.sequence = normalizeSequence(state.sequence || []);
   state.meta.date ||= now.toISOString().slice(0, 10);
   state.meta.timezone ||= "UTC";
   state.meta.selectedLocalTime ||= now.toISOString().slice(0, 16);
+  state.meta.selectedLocalTime = state.meta.selectedLocalTime.replace(/T24:/, "T00:");
   state.meta.activeView ||= "planner";
   state.meta.altitudeMode ||= "targets";
   if (!state.meta.sortKey || state.meta.sortKey === "score") {
@@ -122,7 +135,9 @@ function wireEvents() {
     });
   });
   els.timeSlider.addEventListener("change", () => {
-    updateFromNightSlider(Number(els.timeSlider.value), { forcePlots: true });
+    cancelAnimationFrame(sliderFrame);
+    sliderFrame = 0;
+    updateFromNightSlider(Number(els.timeSlider.value));
     scheduleSave();
   });
   els.timeMinusBtn.addEventListener("click", () => shiftSelectedTime(-30));
@@ -152,12 +167,12 @@ function wireEvents() {
   els.altCanvas.addEventListener("click", handleAltitudeCanvasClick);
   els.altAzCanvas.addEventListener("click", handleAltAzCanvasClick);
   els.skyCanvas.addEventListener("click", handleSkyCanvasClick);
-  els.searchInput.addEventListener("input", render);
-  els.statusFilter.addEventListener("change", render);
-  els.flagFilter.addEventListener("change", render);
-  els.targetLimit.addEventListener("change", render);
-  els.upOnly.addEventListener("change", render);
-  els.hideDone.addEventListener("change", render);
+  els.searchInput.addEventListener("input", applyTargetFilters);
+  els.statusFilter.addEventListener("change", applyTargetFilters);
+  els.flagFilter.addEventListener("change", applyTargetFilters);
+  els.targetLimit.addEventListener("change", applyTargetFilters);
+  els.upOnly.addEventListener("change", applyTargetFilters);
+  els.hideDone.addEventListener("change", applyTargetFilters);
   els.clearFiltersBtn.addEventListener("click", () => {
     els.searchInput.value = "";
     els.statusFilter.value = "active";
@@ -165,7 +180,7 @@ function wireEvents() {
     els.targetLimit.value = "0";
     els.upOnly.checked = false;
     els.hideDone.checked = false;
-    render();
+    applyTargetFilters();
   });
   els.manualTargetBtn.addEventListener("click", openManualTargetModal);
   els.manualTargetClose.addEventListener("click", closeManualTargetModal);
@@ -183,7 +198,7 @@ function wireEvents() {
     if (!target) return;
     target.notes = els.notesBox.value;
     scheduleSave();
-    renderTableOnly();
+    if (parseTargetQuery(els.searchInput.value).terms.length) applyTargetFilters();
   });
   document.querySelectorAll(".statusButtons button").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -205,8 +220,7 @@ function wireEvents() {
     const target = getTarget(selectedId);
     if (target) {
       target.readmeId = els.readmeSelect.value;
-      scheduleSave();
-      renderReadme();
+      renderAndSave();
     }
   });
   els.exportStatusBtn.addEventListener("click", () => downloadJson("lbt_observing_exchange.json", makeStatusExport()));
@@ -216,6 +230,7 @@ function wireEvents() {
   els.targetTable.querySelectorAll("thead th[data-sort]").forEach((th) => {
     th.addEventListener("click", () => setSort(th.dataset.sort));
   });
+  wireTargetTable();
   ["atmSlitAngle", "atmGuideWave", "atmBlueWave", "atmRedWave", "atmSeeing", "atmSlitWidth"].forEach((id) => {
     els[id].addEventListener("input", () => {
       if (id === "atmSlitAngle") syncSlitPaControls(els.atmSlitAngle.value);
@@ -240,7 +255,7 @@ function wireEvents() {
 }
 
 function handleHotkey(event) {
-  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+  if (refreshTask || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
   if (isTypingTarget(event.target)) return;
   const key = event.key.toLowerCase();
   if (key === "arrowleft") {
@@ -300,8 +315,7 @@ function stepSelection(delta) {
   if (!rows.length) return;
   const idx = rows.findIndex((t) => t.id === selectedId);
   const next = rows[clamp(idx + delta, 0, rows.length - 1)] || rows[0];
-  selectedId = next.id;
-  render();
+  selectPlannerTarget(next.id);
 }
 
 function setSelectedLocalParts(date, time) {
@@ -364,28 +378,23 @@ function getTarget(id) {
   return state.targets.find((t) => t.id === id);
 }
 
-function normalizeSequence(sequence) {
+function normalizeSequence(sequence, idMap = new Map()) {
   const validIds = new Set(state.targets.map((t) => t.id));
   const seenTargets = new Set();
   const out = [];
   (sequence || []).forEach((entry) => {
-    if (typeof entry === "string") {
-      if (validIds.has(entry) && !seenTargets.has(entry)) {
-        seenTargets.add(entry);
-        out.push(entry);
-      }
-      return;
-    }
-    if (!entry || typeof entry !== "object") return;
-    if (entry.type === "overhead") {
+    if (isOverheadEntry(entry)) {
+      const minutes = Number(entry.minutes);
       out.push({
         type: "overhead",
         id: entry.id || overheadId(),
-        minutes: Math.max(1, Number(entry.minutes) || 30)
+        minutes: Math.max(1, Number.isFinite(minutes) && minutes !== 0 ? minutes : 30)
       });
       return;
     }
-    const targetId = entry.targetId || entry.id;
+    const oldId = typeof entry === "string" ? entry : entry?.targetId || entry?.id;
+    if (typeof oldId !== "string" || !oldId) return;
+    const targetId = idMap.get(oldId) ?? oldId;
     if (validIds.has(targetId) && !seenTargets.has(targetId)) {
       seenTargets.add(targetId);
       out.push(targetId);
@@ -522,20 +531,25 @@ function localPartsFromUtc(date, zone) {
     return { date: `${y}-${m}-${d}`, time: `${hh}:${mm}` };
   }
   const zoneName = zone === "TUCSON" ? "America/Phoenix" : "America/New_York";
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: zoneName, year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", hour12: false
-  }).formatToParts(date).reduce((acc, p) => (acc[p.type] = p.value, acc), {});
+  const parts = zonedDateParts(date, zoneName);
   return { date: `${parts.year}-${parts.month}-${parts.day}`, time: `${parts.hour}:${parts.minute}` };
 }
 
 function tzOffsetMs(date, timeZone) {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone, year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false
-  }).formatToParts(date).reduce((acc, p) => (acc[p.type] = p.value, acc), {});
+  const parts = zonedDateParts(date, timeZone);
   const asUtc = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour, +parts.minute, +parts.second);
   return asUtc - date.getTime();
+}
+
+function zonedDateParts(date, timeZone) {
+  if (!dateFormatters.has(timeZone)) {
+    dateFormatters.set(timeZone, new Intl.DateTimeFormat("en-US", {
+      timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"
+    }));
+  }
+  return dateFormatters.get(timeZone).formatToParts(date)
+    .reduce((parts, part) => (parts[part.type] = part.value, parts), {});
 }
 
 function render() {
@@ -547,51 +561,45 @@ function render() {
   renderWorkspace();
   renderSummary();
   renderNight();
-  renderPlots();
-  renderTable();
-  renderSelected();
-  renderDiagnostics();
-  renderSequence();
-  renderReadme();
-  renderAtmDisp();
-  renderReadmeIndex();
-  renderReadmeWorkspace();
-  els.stateStamp.textContent = `Saved state: ${state.updatedAt || "not yet saved"}`;
+  if (state.meta.activeView === "planner") {
+    renderFilteredTargets();
+    renderSelected();
+    renderDiagnostics();
+    renderSequence();
+    renderReadme();
+  } else if (state.meta.activeView === "atmdisp") {
+    renderAtmDisp();
+  } else if (state.meta.activeView === "readmes") {
+    renderReadmeIndex();
+    renderReadmeWorkspace();
+  }
 }
 
-function updateFromNightSlider(minutes, options = {}) {
+function updateFromNightSlider(minutes, { light = false } = {}) {
+  const now = clockMs();
+  // Keep the displayed planning time in sync with the plots and table while dragging.
+  if (light && state.meta.activeView === "planner" && now - lastSliderPlotAt < 180) return;
+  lastSliderPlotAt = now;
   const utc = utcFromNightSlider(Number(minutes));
   const parts = localPartsFromUtc(utc, state.meta.timezone);
   state.meta.date = parts.date;
   state.meta.selectedLocalTime = `${parts.date}T${parts.time}`;
-  renderTimeChange(options);
+  renderTimeChange();
 }
 
-function renderTimeChange(options = {}) {
+function renderTimeChange() {
   syncInputs();
   computeMetrics();
-  const redrawPlots = shouldRedrawPlotsForTimeChange(options);
   renderSummary();
   renderNight();
-  if (redrawPlots) renderPlots();
-  renderTable();
-  renderSelected();
-  renderDiagnostics();
-  renderSequence({ timeline: redrawPlots });
-  if (!options.light || redrawPlots || state.meta.activeView === "atmdisp") renderAtmDisp();
-}
-
-function shouldRedrawPlotsForTimeChange(options) {
-  if (options.forcePlots || !options.light) {
-    lastSliderPlotAt = clockMs();
-    return true;
+  if (state.meta.activeView === "planner") {
+    renderFilteredTargets();
+    renderSelected();
+    renderDiagnostics();
+    renderSequence();
+  } else if (state.meta.activeView === "atmdisp") {
+    renderAtmDisp();
   }
-  const now = clockMs();
-  if (now - lastSliderPlotAt > 180) {
-    lastSliderPlotAt = now;
-    return true;
-  }
-  return false;
 }
 
 function clockMs() {
@@ -673,12 +681,17 @@ function formatSolarEventTimes(date) {
 
 function solarEventsForSelectedNight(instant) {
   const midnight = lbtMidnightForSelectedNight(instant);
-  return {
+  const key = midnight.getTime();
+  if (solarEventCache.has(key)) return solarEventCache.get(key);
+  const events = {
     sunset: findSunAltitudeCrossing(new Date(midnight.getTime() - 12 * 3600 * 1000), midnight, -0.833, "down"),
     astroDusk: findSunAltitudeCrossing(new Date(midnight.getTime() - 12 * 3600 * 1000), midnight, -18, "down"),
     astroDawn: findSunAltitudeCrossing(midnight, new Date(midnight.getTime() + 12 * 3600 * 1000), -18, "up"),
     sunrise: findSunAltitudeCrossing(midnight, new Date(midnight.getTime() + 12 * 3600 * 1000), -0.833, "up")
   };
+  solarEventCache.set(key, events);
+  trimMapCache(solarEventCache, 12);
+  return events;
 }
 
 function sunAltitudeAt(date) {
@@ -961,15 +974,67 @@ function scoreTarget(t) {
   return pr + alt + moon + status;
 }
 
-function renderTableOnly() {
-  renderTable();
-  renderSummary();
+function applyTargetFilters() {
+  const rows = visibleTargets();
+  if (rows.length === renderedTableRows.length && rows.every((target, i) => target === renderedTableRows[i])) return;
+  renderFilteredTargets(rows);
 }
 
-function renderTable() {
-  const rows = visibleTargets();
-  const tbody = els.targetTable.querySelector("tbody");
-  tbody.innerHTML = "";
+function renderFilteredTargets(rows = visibleTargets()) {
+  renderPlots(rows);
+  renderTable(rows);
+}
+
+function wireTargetTable() {
+  const tbody = els.targetTable.tBodies[0];
+  const targetRow = (event) => event.target.closest("tr[data-id]");
+  tbody.addEventListener("click", (event) => {
+    const row = targetRow(event);
+    if (!row || event.target.closest(".priorityInput")) return;
+    if (event.target.closest(".statusCycle")) cycleStatus(row.dataset.id);
+    else selectPlannerTarget(row.dataset.id);
+  });
+  tbody.addEventListener("change", (event) => {
+    const row = targetRow(event);
+    if (!row || !event.target.matches(".priorityInput")) return;
+    updateTarget(row.dataset.id, {
+      priority: toNum(event.target.value),
+      prioritySource: "manual"
+    });
+  });
+  tbody.addEventListener("dragstart", (event) => {
+    const row = targetRow(event);
+    if (!row) return;
+    draggedTargetId = row.dataset.id;
+    event.dataTransfer.effectAllowed = "move";
+  });
+  tbody.addEventListener("dragover", (event) => {
+    const row = targetRow(event);
+    if (!row || !draggedTargetId) return;
+    event.preventDefault();
+    row.classList.add("dropTarget");
+  });
+  tbody.addEventListener("dragleave", (event) => {
+    const row = targetRow(event);
+    if (row && !row.contains(event.relatedTarget)) row.classList.remove("dropTarget");
+  });
+  tbody.addEventListener("drop", (event) => {
+    const row = targetRow(event);
+    if (!row || !draggedTargetId) return;
+    event.preventDefault();
+    row.classList.remove("dropTarget");
+    moveTargetBefore(draggedTargetId, row.dataset.id);
+    draggedTargetId = "";
+  });
+  tbody.addEventListener("dragend", () => {
+    draggedTargetId = "";
+    tbody.querySelector(".dropTarget")?.classList.remove("dropTarget");
+  });
+}
+
+function renderTable(rows) {
+  const tbody = els.targetTable.tBodies[0];
+  renderedTableRows = rows;
   els.targetCount.textContent = `${rows.length} shown`;
   els.targetTable.querySelectorAll("thead th[data-sort]").forEach((th) => {
     const active = th.dataset.sort === state.meta.sortKey;
@@ -977,25 +1042,20 @@ function renderTable() {
     th.dataset.dir = active ? state.meta.sortDir : "";
   });
   if (!rows.length) {
-    const tr = document.createElement("tr");
-    tr.innerHTML = `<td colspan="14" class="emptyCell">No targets loaded. Run Update from OSURC, or import scraper output.</td>`;
-    tbody.appendChild(tr);
+    tbody.innerHTML = `<tr><td colspan="14" class="emptyCell">No targets loaded. Run Update from OSURC, or import scraper output.</td></tr>`;
     return;
   }
-  for (const target of rows) {
+  tbody.innerHTML = rows.map((target) => {
     const m = metricsCache.get(target.id) || {};
     const deltaT = targetDeltaTHours(target, m);
-    const tr = document.createElement("tr");
-    tr.className = target.id === selectedId ? "selected" : "";
-    tr.draggable = true;
-    tr.dataset.id = target.id;
-    tr.innerHTML = `
+    const selected = target.id === selectedId ? "selected" : "";
+    return `<tr data-id="${escapeHtml(target.id)}" draggable="true" class="${selected}">
       <td><div class="targetName"><strong>${escapeHtml(target.targetName)}</strong></div></td>
       <td><button class="statusCycle" title="Cycle todo, queued, and observed">${statusBadge(target.status, isTargetQueued(target.id))}</button></td>
       <td class="coordCell">${escapeHtml(raShort(target))}</td>
       <td class="coordCell">${escapeHtml(decShort(target))}</td>
       <td>${escapeHtml(target.programName || "")}</td>
-      <td class="numericCell"><input class="priorityInput" type="number" step="0.1" value="${target.priority ?? ""}" title="Edit priority"></td>
+      <td class="numericCell"><input class="priorityInput" type="number" step="0.1" value="${escapeHtml(target.priority ?? "")}" title="Edit priority"></td>
       <td class="numericCell" title="${haCellTitle(target, m)}">${fmt(m.haHours, 2)}</td>
       <td class="numericCell">${fmt(Number(target.visitHours), 2)}</td>
       <td class="numericCell warningCell ${deltaTWarningClass(target, m, deltaT)}" title="${deltaTTitle(target, m, deltaT)}">${fmt(deltaT, 2)}</td>
@@ -1003,44 +1063,9 @@ function renderTable() {
       <td class="numericCell warningCell ${airmassWarningClass(m)}" title="${airmassWarningTitle(m)}">${fmt(m.airmass, 2)}</td>
       <td class="numericCell warningCell ${moonWarningClass(target)}" title="${moonCellTitle(m)}">${fmt(m.moonSep, 0)}</td>
       <td class="numericCell warningCell ${skyWarningClass(m)}" title="${skyCellTitle(m)}">${fmt(m.skyMag, 1)}</td>
-      <td class="flagsCell">${warningBadgeHtml(target, "compact")}</td>`;
-    tr.addEventListener("click", () => {
-      selectedId = target.id;
-      renderSelected();
-      renderDiagnostics();
-      renderReadme();
-      renderPlots();
-      renderTable();
-    });
-    tr.addEventListener("dragstart", (event) => {
-      draggedTargetId = target.id;
-      event.dataTransfer.effectAllowed = "move";
-    });
-    tr.addEventListener("dragover", (event) => {
-      event.preventDefault();
-      tr.classList.add("dropTarget");
-    });
-    tr.addEventListener("dragleave", () => tr.classList.remove("dropTarget"));
-    tr.addEventListener("drop", (event) => {
-      event.preventDefault();
-      tr.classList.remove("dropTarget");
-      moveTargetBefore(draggedTargetId, target.id);
-    });
-    const priorityInput = tr.querySelector(".priorityInput");
-    priorityInput.addEventListener("click", (event) => event.stopPropagation());
-    priorityInput.addEventListener("change", (event) => {
-      event.stopPropagation();
-      target.priority = toNum(priorityInput.value);
-      target.prioritySource = "manual";
-      renderAndSave();
-    });
-    const statusButton = tr.querySelector(".statusCycle");
-    statusButton.addEventListener("click", (event) => {
-      event.stopPropagation();
-      cycleStatus(target.id);
-    });
-    tbody.appendChild(tr);
-  }
+      <td class="flagsCell">${warningBadgeHtml(target, "compact")}</td>
+    </tr>`;
+  }).join("");
 }
 
 function moonCellTitle(m) {
@@ -1260,10 +1285,11 @@ function addManualTarget(event) {
     observedAt: "",
     manualOrder: nextManualOrder(instrument)
   };
-  state.targets = mergeByIdentity([...state.targets, target]);
+  mergeImportedTargets(state.targets, [target]);
   state.meta.activeInstrument = instrument;
   state.meta.activeView = "planner";
-  selectedId = target.id;
+  const key = targetIdentity(target);
+  selectedId = state.targets.find((candidate) => targetIdentity(candidate) === key).id;
   closeManualTargetModal();
   renderAndSave();
 }
@@ -1422,7 +1448,8 @@ function moonRisk(target) {
 
 function moonLimitForTarget(target) {
   const readme = target.readmeId ? state.readmes.find((r) => r.id === target.readmeId) : null;
-  const text = [readme?.conditions, readme?.text].join(" ");
+  if (!readme) return NaN;
+  const text = [readme.conditions, readme.text].join(" ");
   const match = text.match(/minimum\s+moon\s+angle\s*:?\s*([0-9]+(?:\.[0-9]+)?)/i)
     || text.match(/moon\s+(?:sep(?:aration)?|distance|angle)\s*(?:>|>=|at least|minimum)\s*([0-9]+(?:\.[0-9]+)?)/i);
   return match ? Number(match[1]) : NaN;
@@ -1438,10 +1465,10 @@ function warningBadgeHtml(target, mode) {
   ).join("") + (extra > 0 ? `<span class="warnBadge info" title="${extra} more flags">+${extra}</span>` : "");
 }
 
-function renderSequence(options = {}) {
+function renderSequence() {
   els.sequenceList.innerHTML = "";
   state.sequence = normalizeSequence(state.sequence);
-  if (options.timeline !== false) drawSequenceTimeline();
+  drawSequenceTimeline();
   let targetNumber = 0;
   for (const [idx, entry] of state.sequence.entries()) {
     const t = sequenceEntryTarget(entry);
@@ -1766,13 +1793,13 @@ function renderReadmeWorkspace() {
   els.readmeNotesBox.value = state.readmeNotes[readme.id] || "";
 }
 
-function renderPlots() {
-  drawAltitudePlot();
-  drawAltAzPlot();
-  drawSkyPlot();
+function renderPlots(rows = visibleTargets()) {
+  drawAltitudePlot(rows);
+  drawAltAzPlot(rows);
+  drawSkyPlot(rows);
 }
 
-function drawAltitudePlot() {
+function drawAltitudePlot(rows) {
   const canvas = els.altCanvas;
   const { ctx, w, h } = setupCanvas(canvas);
   fillCanvas(ctx, w, h);
@@ -1790,7 +1817,7 @@ function drawAltitudePlot() {
   const start = lbtNightWindowStart(base);
   drawTwilightBands(ctx, pad, w, h, start);
   drawGrid(ctx, pad, w, h);
-  const targets = uniqueTargets([...queued, ...visibleTargets().slice(0, 14)]);
+  const targets = uniqueTargets([...queued, ...rows.slice(0, 14)]);
   const selected = getTarget(selectedId);
   if (selected && !targets.some((t) => t.id === selected.id)) targets.unshift(selected);
   targets.forEach((target) => {
@@ -1974,23 +2001,36 @@ function handleAltitudeCanvasClick(event) {
   const point = canvasPoint(event, els.altCanvas);
   const mode = state.meta.altitudeMode === "sequence" ? "sequence" : "targets";
   const targetId = mode === "sequence" ? hitSequenceTimeline(point, els.altCanvas) : hitAltitudePlot(point, els.altCanvas);
-  selectPlotTarget(targetId);
+  selectPlannerTarget(targetId);
 }
 
 function handleAltAzCanvasClick(event) {
-  selectPlotTarget(hitAltAzPlot(canvasPoint(event, els.altAzCanvas), els.altAzCanvas));
+  selectPlannerTarget(hitAltAzPlot(canvasPoint(event, els.altAzCanvas), els.altAzCanvas));
 }
 
 function handleSkyCanvasClick(event) {
-  selectPlotTarget(hitSkyPlot(canvasPoint(event, els.skyCanvas), els.skyCanvas));
+  selectPlannerTarget(hitSkyPlot(canvasPoint(event, els.skyCanvas), els.skyCanvas));
 }
 
-function selectPlotTarget(id) {
+function selectPlannerTarget(id) {
   const target = id ? getTarget(id) : null;
   if (!target) return;
+  if (target.instrument && target.instrument !== state.meta.activeInstrument) {
+    selectedId = target.id;
+    state.meta.activeInstrument = target.instrument;
+    renderAndSave();
+    return;
+  }
+  if (target.id === selectedId) return;
   selectedId = target.id;
-  if (target.instrument) state.meta.activeInstrument = target.instrument;
-  render();
+  const tbody = els.targetTable.tBodies[0];
+  tbody.querySelector(".selected")?.classList.remove("selected");
+  tbody.querySelector(`tr[data-id="${CSS.escape(target.id)}"]`)?.classList.add("selected");
+  renderPlots();
+  renderSelected();
+  renderDiagnostics();
+  renderReadme();
+  scheduleSave();
 }
 
 function canvasPoint(event, canvas) {
@@ -2169,8 +2209,8 @@ function drawPriorityLegend(ctx, x, y) {
 function setupCanvas(canvas) {
   const rect = canvas.getBoundingClientRect();
   const dpr = window.devicePixelRatio || 1;
-  const width = Math.max(320, Math.round(rect.width || canvas.clientWidth || canvas.width));
-  const height = Math.max(220, Math.round(rect.height || canvas.clientHeight || canvas.height));
+  const width = Math.max(320, Math.round(rect.width));
+  const height = Math.max(220, Math.round(rect.height));
   const pixelWidth = Math.round(width * dpr);
   const pixelHeight = Math.round(height * dpr);
   if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
@@ -2349,7 +2389,7 @@ function drawMoonAltitude(ctx, start, base, pad, w, h) {
   }
 }
 
-function drawAltAzPlot() {
+function drawAltAzPlot(rows) {
   const canvas = els.altAzCanvas;
   const { ctx, w, h } = setupCanvas(canvas);
   fillCanvas(ctx, w, h);
@@ -2360,7 +2400,7 @@ function drawAltAzPlot() {
   const start = lbtNightWindowStart(base);
   const queued = sequenceTargets();
   const sequenceMode = state.meta.altitudeMode === "sequence";
-  const targets = sequenceMode ? queued : uniqueTargets([...queued, ...visibleTargets().slice(0, 14)]);
+  const targets = sequenceMode ? queued : uniqueTargets([...queued, ...rows.slice(0, 14)]);
   const selected = getTarget(selectedId);
   if (!sequenceMode && selected && !targets.some((t) => t.id === selected.id)) targets.unshift(selected);
 
@@ -2517,7 +2557,7 @@ function uniqueTargets(targets) {
   return out;
 }
 
-function drawSkyPlot() {
+function drawSkyPlot(rows) {
   const canvas = els.skyCanvas;
   const { ctx, w, h } = setupCanvas(canvas);
   fillCanvas(ctx, w, h);
@@ -2565,7 +2605,7 @@ function drawSkyPlot() {
     });
     ctx.stroke();
   }
-  visibleTargets().slice(0, 80).forEach((target) => {
+  rows.slice(0, 80).forEach((target) => {
     const m = metricsCache.get(target.id) || {};
     if (!Number.isFinite(m.alt) || m.alt <= 0) return;
     const rr = r * (1 - m.alt / 90);
@@ -3302,6 +3342,7 @@ function makeStatusExport() {
       id: t.id,
       instrument: t.instrument,
       targetName: t.targetName,
+      programName: t.programName || "",
       raDeg: t.raDeg,
       decDeg: t.decDeg,
       status: t.status || "",
@@ -3329,6 +3370,7 @@ async function importFile(event) {
   const file = event.target.files[0];
   if (!file) return;
   const text = await file.text();
+  await refreshTask;
   if (file.name.toLowerCase().endsWith(".csv")) {
     importCsv(text, file.name);
   } else {
@@ -3341,20 +3383,18 @@ async function importFile(event) {
 function importJson(data) {
   if (Array.isArray(data.statuses) || data.kind === "lbt-status-exchange") {
     if (Array.isArray(data.manualTargets)) {
-      state.targets = mergeByIdentity([...state.targets, ...data.manualTargets.map((t) => ({ ...t, source: "manual" }))]);
-    }
-    if (validSequenceStart(data.sequenceStartUtc)) {
-      state.meta.sequenceStartUtc = data.sequenceStartUtc;
-    }
-    if (Array.isArray(data.sequence)) {
-      state.sequence = normalizeSequence(data.sequence);
+      mergeImportedTargets(state.targets, data.manualTargets.map((t) => ({ ...t, source: "manual" })));
     }
     const rows = data.statuses || [];
-    rows.forEach((row) => {
-      const target = state.targets.find((t) => t.id === row.id) || state.targets.find((t) =>
-        t.instrument === row.instrument && t.targetName === row.targetName);
-      if (target) Object.assign(target, {
-        status: row.status || "",
+    const idMap = new Map();
+    const queued = [];
+    for (const row of rows) {
+      const target = matchExchangeTarget(row);
+      if (row.id) idMap.set(row.id, target?.id || "");
+      if (!target) continue;
+      const legacyQueued = String(row.status || "").toLowerCase() === "queued";
+      Object.assign(target, {
+        status: legacyQueued ? "" : row.status || "",
         notes: row.notes || target.notes || "",
         observedAt: row.observedAt || "",
         priority: row.priority ?? target.priority,
@@ -3362,21 +3402,24 @@ function importJson(data) {
         manualOrder: row.manualOrder ?? target.manualOrder,
         readmeId: row.readmeId || target.readmeId || ""
       });
-      if (target && row.queued === true && !isTargetQueued(target.id)) state.sequence.push(target.id);
-      if (target && row.queued === false) removeTargetFromSequence(target.id);
-      if (target && String(target.status).toLowerCase() === "queued") {
-        if (!isTargetQueued(target.id)) state.sequence.push(target.id);
-        target.status = "";
-      }
-    });
+      if (row.queued === true || legacyQueued) queued.push(target.id);
+      else if (row.queued === false && !Array.isArray(data.sequence)) removeTargetFromSequence(target.id);
+    }
+    if (Array.isArray(data.sequence)) {
+      state.sequence = normalizeSequence(data.sequence, idMap);
+      state.meta.sequenceStartUtc = validSequenceStart(data.sequenceStartUtc) ? data.sequenceStartUtc : "";
+    } else {
+      state.sequence = normalizeSequence([...state.sequence, ...queued]);
+      if (validSequenceStart(data.sequenceStartUtc)) state.meta.sequenceStartUtc = data.sequenceStartUtc;
+    }
     if (!state.sequence.length) state.meta.sequenceStartUtc = "";
-    if (state.sequence.length && !validSequenceStart(state.meta.sequenceStartUtc)) {
+    else if (!validSequenceStart(state.meta.sequenceStartUtc)) {
       state.meta.sequenceStartUtc = selectedUtc().toISOString();
     }
     return;
   }
   if (Array.isArray(data.targets)) {
-    state.targets = mergeByIdentity([...state.targets, ...data.targets]);
+    mergeImportedTargets(state.targets, data.targets);
     return;
   }
   if (data.targets_by_instrument) {
@@ -3384,7 +3427,7 @@ function importJson(data) {
     Object.entries(data.targets_by_instrument).forEach(([instrument, rows]) => {
       rows.forEach((row) => newTargets.push(targetFromScraperRow(row, instrument, "browser-json")));
     });
-    state.targets = mergeByIdentity([...state.targets, ...newTargets]);
+    mergeImportedTargets(state.targets, newTargets);
   }
 }
 
@@ -3392,7 +3435,44 @@ function importCsv(text, filename) {
   const rows = parseCsv(text);
   const inst = (filename.match(/_(MODS|LBC|LUCI|PEPSI|SHARK|P-POL)/i)?.[1] || state.meta.activeInstrument || "Unknown").toUpperCase();
   const targets = rows.map((row) => targetFromScraperRow(row, inst, `browser-csv:${filename}`));
-  state.targets = mergeByIdentity([...state.targets, ...targets]);
+  mergeImportedTargets(state.targets, targets);
+}
+
+function matchExchangeTarget(row) {
+  if (typeof row.programName === "string") {
+    const key = targetIdentity(row);
+    return state.targets.find((target) => targetIdentity(target) === key);
+  }
+  if (!row.instrument || !row.targetName) return getTarget(row.id);
+  const matches = state.targets.filter((target) =>
+    target.instrument === row.instrument && target.targetName === row.targetName);
+  if (matches.length === 1) return matches[0];
+  const sameCoordinates = matches.filter((target) =>
+    target.raDeg === row.raDeg && target.decDeg === row.decDeg);
+  return sameCoordinates.length === 1 ? sameCoordinates[0] : null;
+}
+
+function mergeImportedTargets(currentTargets, incomingTargets) {
+  // Reserve existing IDs for their current identities before merging an import.
+  const identitiesById = new Map();
+  const all = [...currentTargets, ...incomingTargets].map((target) => {
+    const key = targetIdentity(target);
+    let id = target.id;
+    if (!id || (identitiesById.has(id) && identitiesById.get(id) !== key)) {
+      id = hash(`target|${key}`);
+      while (identitiesById.has(id) && identitiesById.get(id) !== key) id = hash(`${id}|${key}`);
+    }
+    identitiesById.set(id, key);
+    return id === target.id ? target : { ...target, id };
+  });
+  state.targets = mergeByIdentity(all);
+  const byIdentity = new Map(state.targets.map((target) => [targetIdentity(target), target.id]));
+  const idMap = new Map();
+  for (const target of currentTargets) {
+    if (!idMap.has(target.id)) idMap.set(target.id, byIdentity.get(targetIdentity(target)));
+  }
+  state.sequence = normalizeSequence(state.sequence, idMap);
+  selectedId = idMap.get(selectedId) || selectedId;
 }
 
 function targetFromScraperRow(row, instrument, source) {
@@ -3475,45 +3555,113 @@ function targetSourceRank(source) {
   return dateRank * 10 + kindRank;
 }
 
-async function rebuildFromFiles() {
-  const res = await fetch("/api/rebuild");
-  state = await res.json();
-  applyDefaults();
-  renderAndSave();
+function rebuildFromFiles() {
+  if (!refreshTask) {
+    refreshTask = refreshCatalog().finally(() => { refreshTask = null; });
+  }
+  return refreshTask;
+}
+
+async function refreshCatalog() {
+  // Keep the saved snapshot and the returned catalog in sync during the refresh.
+  const controls = document.querySelectorAll(".shell, .timebar");
+  controls.forEach((el) => { el.inert = true; });
+  try {
+    if (!await saveState(false)) return;
+    setStateStamp("Refreshing local files…");
+    const res = await fetch("/api/rebuild", { headers: stateRevisionHeaders() });
+    if (res.status === 409 || res.status === 412) {
+      showStateConflict(res.status);
+      return;
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    applyState(await res.json());
+    render();
+  } catch (error) {
+    setStateStamp(`Refresh failed: ${error.message}`);
+  } finally {
+    controls.forEach((el) => { el.inert = false; });
+  }
 }
 
 async function runScraper() {
   if (!confirm(`Run the Selenium scraper for ${state.meta.date}? This may open ChromeDriver and contact the OSURC queue page.`)) return;
+  els.scrapeBtn.disabled = true;
+  els.rebuildBtn.disabled = true;
   els.scrapeLog.style.display = "block";
   els.scrapeLog.textContent = "Running scraper...";
-  const res = await fetch("/api/run-scraper", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ date: state.meta.date })
-  });
-  const data = await res.json();
-  els.scrapeLog.textContent = `${data.ok ? "Done" : "Failed"}\n\n${data.stdout || ""}\n${data.stderr || data.error || ""}`;
-  if (data.state) {
-    state = data.state;
-    applyDefaults();
-    renderAndSave();
+  try {
+    const res = await fetch("/api/run-scraper", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...runHeaders() },
+      body: JSON.stringify({ date: state.meta.date, refresh: false })
+    });
+    const data = await res.json();
+    els.scrapeLog.textContent = `${data.ok ? "Done" : "Failed"}
+
+${data.stdout || ""}
+${data.stderr || data.error || ""}`;
+    if (res.status === 412) showStateConflict(res.status);
+    if (typeof data.returncode === "number") await rebuildFromFiles();
+  } catch (error) {
+    els.scrapeLog.textContent = `Scraper request failed: ${error.message}`;
+  } finally {
+    els.scrapeBtn.disabled = false;
+    els.rebuildBtn.disabled = false;
   }
 }
 
 function scheduleSave() {
+  if (refreshTask) return;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => saveState(false), 500);
 }
 
-async function saveState(show) {
-  const res = await fetch("/api/state", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(state)
+function runHeaders() {
+  return { "X-LBT-Run": runName || "-" };
+}
+
+function stateRevisionHeaders() {
+  return { ...runHeaders(), "X-LBT-State-Revision": String(state.revision ?? 0) };
+}
+
+function setStateStamp(message) {
+  els.stateStamp.textContent = runName ? `${runName} · ${message}` : message;
+}
+
+function showStateConflict(status) {
+  const reason = status === 412 ? "The server switched observing runs." : "Another tab updated the run.";
+  setStateStamp(`${reason} Export any unsaved edits before reloading.`);
+}
+
+function saveState(show) {
+  clearTimeout(saveTimer);
+  state.meta.selectedTargetId = selectedId;
+  const body = JSON.stringify(state);
+  saveQueue = saveQueue.then(async () => {
+    try {
+      const res = await fetch("/api/state", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...stateRevisionHeaders() },
+        body
+      });
+      if (res.status === 409 || res.status === 412) {
+        showStateConflict(res.status);
+        return false;
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (!data.ok || !data.updatedAt) throw new Error("server did not confirm the save");
+      state.updatedAt = data.updatedAt;
+      state.revision = data.revision;
+      setStateStamp(show ? `Saved: ${state.updatedAt}` : `Autosaved: ${state.updatedAt}`);
+      return true;
+    } catch (error) {
+      setStateStamp(`Save failed: ${error.message}. Use Save to retry.`);
+      return false;
+    }
   });
-  const data = await res.json();
-  if (data.updatedAt) state.updatedAt = data.updatedAt;
-  els.stateStamp.textContent = show ? `Saved: ${state.updatedAt}` : `Autosaved: ${state.updatedAt}`;
+  return saveQueue;
 }
 
 function isObserved(t) {
