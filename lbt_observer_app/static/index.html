@@ -30,7 +30,8 @@
     <div class="timebar">
       <label>Date <input id="dateInput" type="date"></label>
       <label>Time <input id="timeInput" type="time" step="60"></label>
-      <label class="sliderLabel">Night
+      <label class="sliderLabel">
+        <span>Night <span id="sliderPreview" aria-hidden="true"></span></span>
         <input id="timeSlider" type="range" min="0" max="840" step="1">
       </label>
       <button id="timeMinusBtn" class="iconBtn" title="Move time back 30 minutes; rolls to the previous date at midnight">-30m</button>

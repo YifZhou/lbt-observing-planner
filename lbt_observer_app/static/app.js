@@ -15,8 +15,6 @@ let refreshTask = null;
 let draggedTargetId = "";
 let draggedSequenceIndex = -1;
 let sliderFrame = 0;
-let pendingSliderMinutes = null;
-let lastSliderPlotAt = 0;
 
 const $ = (id) => document.getElementById(id);
 const fmt = (x, digits = 1) => Number.isFinite(x) ? x.toFixed(digits) : "";
@@ -27,16 +25,14 @@ const mod = (x, n) => ((x % n) + n) % n;
 const ALT_PLOT_HOURS = 14;
 const ATM_DISPLAY_LIMIT_ARCSEC = 3;
 const ATM_WAVES_MICRON = [0.35, 0.45, 0.55, 0.65, 0.75, 0.85, 0.95];
-const ATM_PLOT_BG = "#0b1118";
-const ATM_GRID = "rgba(123,145,156,0.28)";
-const ATM_BORDER = "rgba(102,209,122,0.45)";
-const ATM_AXIS_TEXT = "#bac8cf";
+const PLOT_COLORS = {};
+const ATM_GRID = "rgba(160,143,131,0.25)";
 const LBT_ELEVATION_M = 3269;
 const ATM_TEMP_C = 2;
 
 document.addEventListener("DOMContentLoaded", async () => {
   [
-    "dateInput", "timeInput", "timeSlider", "timeMinusBtn", "timePlusBtn", "utTime", "lbtLocalTime", "observerLocalTime", "zoneInput", "nowBtn", "saveBtn", "rebuildBtn",
+    "dateInput", "timeInput", "timeSlider", "sliderPreview", "timeMinusBtn", "timePlusBtn", "utTime", "lbtLocalTime", "observerLocalTime", "zoneInput", "nowBtn", "saveBtn", "rebuildBtn",
     "instrumentTabs", "searchInput", "statusFilter", "flagFilter", "targetLimit", "upOnly", "hideDone", "manualTargetBtn",
     "nightStats", "summaryCards", "altCanvas", "altTargetsModeBtn", "altSequenceModeBtn", "altAzCanvas", "skyCanvas", "targetTable",
     "targetCount", "plotTargetLabel", "selectedTitle", "selectedMeta", "warningBadges", "diagnosticsGrid",
@@ -56,6 +52,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     "manualHaLimit", "manualReadme", "manualNotes", "manualTargetError"
   ].forEach((id) => { els[id] = $(id); });
 
+  const theme = getComputedStyle(document.documentElement);
+  for (const name of ["plot-bg", "plot-frame", "plot-cursor", "line", "text", "muted", "gold", "red", "green", "teal", "blue"]) {
+    PLOT_COLORS[name] = theme.getPropertyValue(`--${name}`).trim();
+  }
   await loadState();
   els.searchInput.value = "";
   wireEvents();
@@ -127,19 +127,21 @@ function wireEvents() {
     renderAndSave();
   });
   els.timeSlider.addEventListener("input", () => {
-    pendingSliderMinutes = Number(els.timeSlider.value);
     if (sliderFrame) return;
     sliderFrame = requestAnimationFrame(() => {
       sliderFrame = 0;
-      updateFromNightSlider(pendingSliderMinutes, { light: true });
+      const minutes = Number(els.timeSlider.value);
+      if (state.meta.activeView === "planner") renderSliderPreview(minutes);
+      else updateFromNightSlider(minutes);
     });
   });
   els.timeSlider.addEventListener("change", () => {
-    cancelAnimationFrame(sliderFrame);
-    sliderFrame = 0;
+    clearSliderPreview();
     updateFromNightSlider(Number(els.timeSlider.value));
     scheduleSave();
   });
+  els.timeSlider.addEventListener("pointercancel", restoreSliderPosition);
+  els.timeSlider.addEventListener("blur", restoreSliderPosition);
   els.timeMinusBtn.addEventListener("click", () => shiftSelectedTime(-30));
   els.timePlusBtn.addEventListener("click", () => shiftSelectedTime(30));
   els.zoneInput.addEventListener("change", () => {
@@ -554,6 +556,7 @@ function zonedDateParts(date, timeZone) {
 
 function render() {
   if (!state) return;
+  clearSliderPreview();
   syncInputs();
   computeMetrics();
   ensureSelected();
@@ -562,10 +565,10 @@ function render() {
   renderSummary();
   renderNight();
   if (state.meta.activeView === "planner") {
+    renderSequence();
     renderFilteredTargets();
     renderSelected();
     renderDiagnostics();
-    renderSequence();
     renderReadme();
   } else if (state.meta.activeView === "atmdisp") {
     renderAtmDisp();
@@ -575,12 +578,38 @@ function render() {
   }
 }
 
-function updateFromNightSlider(minutes, { light = false } = {}) {
-  const now = clockMs();
-  // Keep the displayed planning time in sync with the plots and table while dragging.
-  if (light && state.meta.activeView === "planner" && now - lastSliderPlotAt < 180) return;
-  lastSliderPlotAt = now;
-  const utc = utcFromNightSlider(Number(minutes));
+function renderSliderPreview(minutes) {
+  const date = utcFromNightSlider(minutes);
+  const context = currentObservingContext(date);
+  const rows = renderedTableRows;
+  // Keep the tracks already on screen and recompute their markers at the preview time.
+  const targets = uniqueTargets([...rows.slice(0, 80), ...sequenceTargets(), getTarget(selectedId)]);
+  const previewMetrics = new Map();
+  for (const target of targets) {
+    if (target.raDeg == null || target.decDeg == null) continue;
+    previewMetrics.set(target.id, altAzAtLst(target.raDeg, target.decDeg, context.lstDeg, LBT.latDeg));
+  }
+  renderPlots(rows, context, previewMetrics);
+  drawSequenceTimeline(date);
+  els.sliderPreview.textContent = `Plot preview ${timeOnlyLabel(date, state.meta.timezone)}`;
+}
+
+function clearSliderPreview() {
+  cancelAnimationFrame(sliderFrame);
+  sliderFrame = 0;
+  els.sliderPreview.textContent = "";
+}
+
+function restoreSliderPosition() {
+  if (state.meta.activeView !== "planner" || (!sliderFrame && !els.sliderPreview.textContent)) return;
+  clearSliderPreview();
+  syncInputs();
+  renderPlots(renderedTableRows);
+  drawSequenceTimeline();
+}
+
+function updateFromNightSlider(minutes) {
+  const utc = utcFromNightSlider(minutes);
   const parts = localPartsFromUtc(utc, state.meta.timezone);
   state.meta.date = parts.date;
   state.meta.selectedLocalTime = `${parts.date}T${parts.time}`;
@@ -593,17 +622,13 @@ function renderTimeChange() {
   renderSummary();
   renderNight();
   if (state.meta.activeView === "planner") {
+    renderSequence();
     renderFilteredTargets();
     renderSelected();
     renderDiagnostics();
-    renderSequence();
   } else if (state.meta.activeView === "atmdisp") {
     renderAtmDisp();
   }
-}
-
-function clockMs() {
-  return typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
 }
 
 function ensureSelected() {
@@ -1466,9 +1491,9 @@ function warningBadgeHtml(target, mode) {
 }
 
 function renderSequence() {
-  els.sequenceList.innerHTML = "";
   state.sequence = normalizeSequence(state.sequence);
   drawSequenceTimeline();
+  els.sequenceList.innerHTML = "";
   let targetNumber = 0;
   for (const [idx, entry] of state.sequence.entries()) {
     const t = sequenceEntryTarget(entry);
@@ -1531,33 +1556,26 @@ function renderSequence() {
   }
 }
 
-function drawSequenceTimeline() {
+function drawSequenceTimeline(base = selectedUtc()) {
   const canvas = els.sequenceTimeline;
   if (!canvas) return;
   const { ctx, w, h } = setupCanvas(canvas);
   fillCanvas(ctx, w, h);
   const pad = { l: 8, r: 8, t: 22, b: 30 };
-  const base = selectedUtc();
   const start = lbtNightWindowStart(base);
   const end = new Date(start.getTime() + ALT_PLOT_HOURS * 3600 * 1000);
   const plotW = w - pad.l - pad.r;
   const plotH = h - pad.t - pad.b;
   drawMiniTwilightBands(ctx, pad, w, h, start);
-  ctx.strokeStyle = "#273443";
+  ctx.strokeStyle = PLOT_COLORS.line;
   ctx.strokeRect(pad.l, pad.t, plotW, plotH);
   const xForTime = (date) => pad.l + clamp((date - start) / (end - start), 0, 1) * plotW;
   const xNow = xForTime(base);
-  ctx.strokeStyle = "#edf4f7";
-  ctx.globalAlpha = 0.75;
-  ctx.beginPath();
-  ctx.moveTo(xNow, pad.t);
-  ctx.lineTo(xNow, pad.t + plotH);
-  ctx.stroke();
-  ctx.globalAlpha = 1;
+  drawPlotTimeMarker(ctx, xNow, pad.t, pad.t + plotH);
   const schedule = sequenceSchedule();
   const targetCount = schedule.filter((item) => item.target).length;
   if (!schedule.length) {
-    ctx.fillStyle = "#91a1aa";
+    ctx.fillStyle = PLOT_COLORS.muted;
     ctx.font = "12px system-ui";
     ctx.fillText("Queue empty", pad.l + 8, pad.t + 26);
   }
@@ -1565,18 +1583,18 @@ function drawSequenceTimeline() {
     const x0 = xForTime(item.start);
     const x1 = xForTime(item.end);
     const y0 = pad.t + 12 + (idx % 4) * 22;
-    const color = item.target ? priorityColor(item.target) : "#91a1aa";
+    const color = item.target ? priorityColor(item.target) : PLOT_COLORS.muted;
     ctx.fillStyle = color;
-    ctx.globalAlpha = item.target ? 0.84 : 0.56;
+    ctx.globalAlpha = item.target ? 0.35 : 0.25;
     ctx.fillRect(x0, y0, Math.max(3, x1 - x0), 14);
     ctx.globalAlpha = 1;
-    ctx.fillStyle = "#edf4f7";
+    ctx.fillStyle = PLOT_COLORS.text;
     ctx.font = "11px system-ui";
     const label = item.target ? `${item.targetIndex + 1}. ${item.target.targetName}` : `OH ${fmt(item.durationHours, 2)} hr`;
     const labelX = clamp(x0 + 4, pad.l + 3, w - pad.r - ctx.measureText(label).width - 3);
     ctx.fillText(label, labelX, y0 + 11);
   });
-  ctx.fillStyle = "#91a1aa";
+  ctx.fillStyle = PLOT_COLORS.muted;
   ctx.font = "11px system-ui";
   for (let step = 0; step <= ALT_PLOT_HOURS; step += 2) {
     const tick = new Date(start.getTime() + step * 3600 * 1000);
@@ -1584,7 +1602,7 @@ function drawSequenceTimeline() {
     const label = localPartsFromUtc(tick, state.meta.timezone).time.slice(0, 5);
     ctx.fillText(label, clamp(x - 12, pad.l + 2, w - pad.r - ctx.measureText(label).width - 2), h - 8);
   }
-  ctx.fillStyle = "#c9d7de";
+  ctx.fillStyle = PLOT_COLORS.text;
   ctx.font = "12px system-ui";
   ctx.fillText(`${targetCount} targets / ${fmt(sequenceTotalHours(), 2)} hr`, pad.l + 4, 15);
 }
@@ -1793,13 +1811,14 @@ function renderReadmeWorkspace() {
   els.readmeNotesBox.value = state.readmeNotes[readme.id] || "";
 }
 
-function renderPlots(rows = visibleTargets()) {
-  drawAltitudePlot(rows);
-  drawAltAzPlot(rows);
-  drawSkyPlot(rows);
+function renderPlots(rows = visibleTargets(), context = currentObservingContext(selectedUtc()), metrics = metricsCache) {
+  const start = lbtNightWindowStart(context.date);
+  drawAltitudePlot(rows, context, metrics, start);
+  drawAltAzPlot(rows, context, metrics, start);
+  drawSkyPlot(rows, context, metrics);
 }
 
-function drawAltitudePlot(rows) {
+function drawAltitudePlot(rows, context, metrics, start) {
   const canvas = els.altCanvas;
   const { ctx, w, h } = setupCanvas(canvas);
   fillCanvas(ctx, w, h);
@@ -1808,13 +1827,12 @@ function drawAltitudePlot(rows) {
   els.altSequenceModeBtn.classList.toggle("active", mode === "sequence");
   const queued = sequenceTargets();
   if (mode === "sequence") {
-    drawLargeSequenceTimeline(ctx, w, h);
-    els.plotTargetLabel.textContent = `${queued.length} queued / ${fmt(sequenceTotalHours(), 2)} hr`;
+    drawLargeSequenceTimeline(ctx, w, h, context.date, start);
+    setPlotTargetLabel(`${queued.length} queued / ${fmt(sequenceTotalHours(), 2)} hr`);
     return;
   }
   const pad = { l: 50, r: 18, t: 24, b: 40 };
-  const base = selectedUtc();
-  const start = lbtNightWindowStart(base);
+  const base = context.date;
   drawTwilightBands(ctx, pad, w, h, start);
   drawGrid(ctx, pad, w, h);
   const targets = uniqueTargets([...queued, ...rows.slice(0, 14)]);
@@ -1826,13 +1844,13 @@ function drawAltitudePlot(rows) {
     const isQueued = isTargetQueued(target.id);
     const stroke = priorityColor(target);
     if (isSelected) {
-      drawAltTrack(ctx, target, start, pad, w, h, "rgba(255,255,255,0.24)", 9, []);
+      drawAltTrack(ctx, target, start, pad, w, h, "rgba(207,189,169,0.22)", 9, []);
     }
     if (isQueued && !isSelected) {
-      drawAltTrack(ctx, target, start, pad, w, h, "rgba(120,174,247,0.22)", 7, [10, 7]);
+      drawAltTrack(ctx, target, start, pad, w, h, "rgba(149,170,199,0.26)", 7, [10, 7]);
     }
     drawAltTrack(ctx, target, start, pad, w, h, stroke, isSelected ? 4 : isQueued ? 3 : 1.6, isQueued && !isSelected ? [10, 7] : []);
-    const nowAlt = metricsCache.get(target.id)?.alt;
+    const nowAlt = metrics.get(target.id)?.alt;
     if (Number.isFinite(nowAlt) && nowAlt > 0 && (isSelected || isQueued)) {
       const x = pad.l + ((base - start) / (ALT_PLOT_HOURS * 3600 * 1000)) * (w - pad.l - pad.r);
       const y = pad.t + (1 - clamp(nowAlt, 0, 90) / 90) * (h - pad.t - pad.b);
@@ -1840,25 +1858,19 @@ function drawAltitudePlot(rows) {
       ctx.beginPath();
       ctx.arc(x, y, isSelected ? 6 : 5, 0, Math.PI * 2);
       ctx.fill();
-      ctx.fillStyle = "#edf4f7";
+      ctx.fillStyle = PLOT_COLORS.text;
       ctx.font = "13px system-ui";
       const labelWidth = ctx.measureText(target.targetName).width;
       const lx = x + labelWidth + 14 > w - pad.r ? x - labelWidth - 10 : x + 8;
       ctx.fillText(target.targetName, lx, y - 8);
     }
   });
-  drawMoonAltitude(ctx, start, base, pad, w, h);
+  drawMoonAltitude(ctx, start, context, pad, w, h);
   ctx.setLineDash([]);
   const xNow = pad.l + ((base - start) / (ALT_PLOT_HOURS * 3600 * 1000)) * (w - pad.l - pad.r);
-  ctx.strokeStyle = "#ffffff";
-  ctx.globalAlpha = 0.7;
-  ctx.beginPath();
-  ctx.moveTo(xNow, pad.t);
-  ctx.lineTo(xNow, h - pad.b);
-  ctx.stroke();
-  ctx.globalAlpha = 1;
+  drawPlotTimeMarker(ctx, xNow, pad.t, h - pad.b);
   drawPriorityLegend(ctx, pad.l + 8, pad.t + 16);
-  ctx.fillStyle = "#91a1aa";
+  ctx.fillStyle = PLOT_COLORS.muted;
   ctx.font = "13px system-ui";
   for (let step = 0; step <= ALT_PLOT_HOURS; step += 1) {
     const tickDate = new Date(start.getTime() + step * 3600 * 1000);
@@ -1867,38 +1879,40 @@ function drawAltitudePlot(rows) {
     const x = pad.l + step / ALT_PLOT_HOURS * (w - pad.l - pad.r);
     ctx.fillText(label, x - 8, h - 12);
     if (Math.abs(step - ALT_PLOT_HOURS / 2) < 0.01) {
-      ctx.fillStyle = "rgba(237,244,247,0.75)";
+      ctx.fillStyle = PLOT_COLORS.muted;
       ctx.fillText("LBT midnight", x - 38, pad.t + 18);
-      ctx.fillStyle = "#91a1aa";
+      ctx.fillStyle = PLOT_COLORS.muted;
     }
   }
-  ctx.fillStyle = "rgba(237,244,247,0.72)";
-  ctx.fillText("selected: white halo; queued: blue halo/dash", pad.l + 8, pad.t + 34);
-  ctx.fillStyle = "#91a1aa";
+  ctx.fillStyle = PLOT_COLORS.muted;
+  ctx.fillText("selected: pale halo; queued: blue halo/dash", pad.l + 8, pad.t + 34);
+  ctx.fillStyle = PLOT_COLORS.muted;
   ctx.font = "13px system-ui";
   const xLabel = `Time (${timezoneLabel(state.meta.timezone)})`;
   const xLabelWidth = ctx.measureText(xLabel).width;
   ctx.fillText(xLabel, pad.l + (w - pad.l - pad.r - xLabelWidth) / 2, h - 2);
-  els.plotTargetLabel.textContent = selected ? `${selected.targetName}; queued ${sequenceTargets().length}` : "";
+  setPlotTargetLabel(selected ? `${selected.targetName}; queued ${queued.length}` : "");
 }
 
-function drawLargeSequenceTimeline(ctx, w, h) {
+function setPlotTargetLabel(label) {
+  if (label !== els.plotTargetLabel.textContent) els.plotTargetLabel.textContent = label;
+}
+
+function drawLargeSequenceTimeline(ctx, w, h, base, start) {
   const pad = { l: 50, r: 18, t: 42, b: 44 };
   const plotW = w - pad.l - pad.r;
   const plotH = h - pad.t - pad.b;
-  const base = selectedUtc();
-  const start = lbtNightWindowStart(base);
   const end = new Date(start.getTime() + ALT_PLOT_HOURS * 3600 * 1000);
   const plotStartMs = start.getTime();
   const plotEndMs = end.getTime();
   const schedule = sequenceSchedule();
   const queued = schedule.map((item) => item.target).filter(Boolean);
   drawMiniTwilightBands(ctx, pad, w, h, start);
-  ctx.strokeStyle = "#273443";
+  ctx.strokeStyle = PLOT_COLORS.line;
   ctx.lineWidth = 1;
   ctx.strokeRect(pad.l, pad.t, plotW, plotH);
   const y30 = pad.t + (1 - 30 / 90) * plotH;
-  ctx.strokeStyle = "rgba(242,184,75,0.78)";
+  ctx.strokeStyle = "rgba(209,170,115,0.73)";
   ctx.lineWidth = 1.4;
   ctx.setLineDash([8, 6]);
   ctx.beginPath();
@@ -1908,29 +1922,22 @@ function drawLargeSequenceTimeline(ctx, w, h) {
   ctx.setLineDash([]);
   for (let step = 0; step <= ALT_PLOT_HOURS; step += 1) {
     const x = pad.l + step / ALT_PLOT_HOURS * plotW;
-    ctx.strokeStyle = step % 2 === 0 ? "rgba(120,145,156,0.25)" : "rgba(120,145,156,0.12)";
+    ctx.strokeStyle = step % 2 === 0 ? "rgba(160,143,131,0.25)" : "rgba(160,143,131,0.12)";
     ctx.beginPath();
     ctx.moveTo(x, pad.t);
     ctx.lineTo(x, pad.t + plotH);
     ctx.stroke();
     const tick = new Date(plotStartMs + step * 3600 * 1000);
     const label = localPartsFromUtc(tick, state.meta.timezone).time.slice(0, 5);
-    ctx.fillStyle = "#91a1aa";
+    ctx.fillStyle = PLOT_COLORS.muted;
     ctx.font = "13px system-ui";
     ctx.fillText(label, clamp(x - 14, pad.l + 2, w - pad.r - ctx.measureText(label).width - 2), h - 14);
   }
   const xForTime = (date) => pad.l + clamp((date - start) / (plotEndMs - plotStartMs), 0, 1) * plotW;
   const xNow = xForTime(base);
-  ctx.strokeStyle = "#edf4f7";
-  ctx.lineWidth = 2;
-  ctx.globalAlpha = 0.75;
-  ctx.beginPath();
-  ctx.moveTo(xNow, pad.t);
-  ctx.lineTo(xNow, pad.t + plotH);
-  ctx.stroke();
-  ctx.globalAlpha = 1;
+  drawPlotTimeMarker(ctx, xNow, pad.t, pad.t + plotH);
   if (!schedule.length) {
-    ctx.fillStyle = "#91a1aa";
+    ctx.fillStyle = PLOT_COLORS.muted;
     ctx.font = "18px system-ui";
     ctx.fillText("Queue empty", pad.l + 16, pad.t + 38);
   }
@@ -1944,28 +1951,30 @@ function drawLargeSequenceTimeline(ctx, w, h) {
     const x0 = pad.l + ((clippedStart.getTime() - plotStartMs) / (plotEndMs - plotStartMs)) * plotW;
     const x1 = pad.l + ((clippedEnd.getTime() - plotStartMs) / (plotEndMs - plotStartMs)) * plotW;
     const y = pad.t + 10 + idx * rowH;
-    const color = item.target ? priorityColor(item.target) : "#91a1aa";
+    const color = item.target ? priorityColor(item.target) : PLOT_COLORS.muted;
     ctx.fillStyle = color;
-    ctx.globalAlpha = item.target ? 0.88 : 0.55;
+    ctx.globalAlpha = item.target ? 0.35 : 0.25;
     ctx.fillRect(x0, y, Math.max(4, x1 - x0), barH);
-    ctx.globalAlpha = 1;
-    ctx.strokeStyle = "rgba(255,255,255,0.32)";
+    ctx.globalAlpha = 0.72;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1;
     ctx.strokeRect(x0, y, Math.max(4, x1 - x0), barH);
+    ctx.globalAlpha = 1;
     const label = item.target
       ? `${item.targetIndex + 1}. ${item.target.targetName}  ${fmt(item.durationHours, 2)} hr`
       : `Overhead  ${fmt(item.durationHours, 2)} hr`;
     ctx.font = `${barH >= 22 ? 13 : 11}px system-ui`;
     const labelWidth = ctx.measureText(label).width;
     const labelX = clamp(x0 + 7, pad.l + 5, w - pad.r - labelWidth - 5);
-    ctx.fillStyle = "#edf4f7";
+    ctx.fillStyle = PLOT_COLORS.text;
     ctx.fillText(label, labelX, y + barH * 0.68);
   });
   drawActiveSequenceAltitude(ctx, schedule, base, start, pad, w, h);
   const targetCount = schedule.filter((item) => item.target).length;
-  ctx.fillStyle = "#c9d7de";
+  ctx.fillStyle = PLOT_COLORS.text;
   ctx.font = "14px system-ui";
   ctx.fillText(`${targetCount} targets / ${fmt(sequenceTotalHours(), 2)} hr`, pad.l, 22);
-  ctx.fillStyle = "#91a1aa";
+  ctx.fillStyle = PLOT_COLORS.muted;
   ctx.font = "13px system-ui";
   const xLabel = `Time (${timezoneLabel(state.meta.timezone)})`;
   ctx.fillText(xLabel, pad.l + (plotW - ctx.measureText(xLabel).width) / 2, h - 2);
@@ -2179,28 +2188,28 @@ function lbtMidnightForSelectedNight(instant) {
 
 function priorityColor(target) {
   const p = Number(target.priority);
-  if (!Number.isFinite(p)) return "#95a7b2";
-  if (p <= 1) return "#ec6a5d";
-  if (p <= 2) return "#f2b84b";
-  if (p <= 10) return "#66d17a";
-  if (p <= 50) return "#3dc7b5";
-  return "#78aef7";
+  if (!Number.isFinite(p)) return PLOT_COLORS.muted;
+  if (p <= 1) return PLOT_COLORS.red;
+  if (p <= 2) return PLOT_COLORS.gold;
+  if (p <= 10) return PLOT_COLORS.green;
+  if (p <= 50) return PLOT_COLORS.teal;
+  return PLOT_COLORS.blue;
 }
 
 function drawPriorityLegend(ctx, x, y) {
   const items = [
-    ["P1", "#ec6a5d"],
-    ["P2", "#f2b84b"],
-    ["P<=10", "#66d17a"],
-    ["P<=50", "#3dc7b5"],
-    ["P>50", "#78aef7"]
+    ["P1", PLOT_COLORS.red],
+    ["P2", PLOT_COLORS.gold],
+    ["P<=10", PLOT_COLORS.green],
+    ["P<=50", PLOT_COLORS.teal],
+    ["P>50", PLOT_COLORS.blue]
   ];
   ctx.font = "12px system-ui";
   let dx = x;
   items.forEach(([label, color]) => {
     ctx.fillStyle = color;
     ctx.fillRect(dx, y - 8, 16, 7);
-    ctx.fillStyle = "rgba(237,244,247,0.72)";
+    ctx.fillStyle = PLOT_COLORS.muted;
     ctx.fillText(label, dx + 21, y);
     dx += label.length > 3 ? 76 : 54;
   });
@@ -2307,7 +2316,7 @@ function drawTwilightBands(ctx, pad, w, h, start) {
     ctx.fillStyle = band.color;
     ctx.fillRect(x, pad.t, plotW / samples + 1, plotH);
     if (i > 0 && [-18, -12, -6, 0].some((level) => Math.abs(sunAlt - level) < 0.35)) {
-      ctx.strokeStyle = "rgba(255,255,255,0.18)";
+      ctx.strokeStyle = "rgba(207,189,169,0.20)";
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(x, pad.t);
@@ -2315,7 +2324,7 @@ function drawTwilightBands(ctx, pad, w, h, start) {
       ctx.stroke();
     }
     if (i % 18 === 4 && x - lastLabelX > 120) {
-      ctx.fillStyle = "rgba(237,244,247,0.36)";
+      ctx.fillStyle = PLOT_COLORS.muted;
       ctx.font = "12px system-ui";
       ctx.fillText(band.label.replace(" twilight", ""), x + 4, pad.t + plotH - 10);
       lastLabelX = x;
@@ -2332,7 +2341,7 @@ function drawTwilightBands(ctx, pad, w, h, start) {
   legend.forEach(([label, color]) => {
     ctx.fillStyle = color;
     ctx.fillRect(lx, pad.t + 8, 18, 8);
-    ctx.fillStyle = "rgba(237,244,247,0.70)";
+    ctx.fillStyle = PLOT_COLORS.muted;
     ctx.fillText(label, lx + 24, pad.t + 16);
     lx += label === "Astronomical" ? 116 : 88;
   });
@@ -2353,10 +2362,10 @@ function drawAltTrack(ctx, target, start, pad, w, h, color, width, dash) {
   ctx.stroke();
 }
 
-function drawMoonAltitude(ctx, start, base, pad, w, h) {
+function drawMoonAltitude(ctx, start, { date: base, moon, moonAltAz: pos }, pad, w, h) {
   const points = moonAltitudeTrack(start);
   const denom = Math.max(points.length - 1, 1);
-  ctx.strokeStyle = "rgba(242,184,75,0.82)";
+  ctx.strokeStyle = "rgba(209,170,115,0.82)";
   ctx.lineWidth = 2.2;
   ctx.setLineDash([5, 6]);
   ctx.beginPath();
@@ -2377,35 +2386,31 @@ function drawMoonAltitude(ctx, start, base, pad, w, h) {
   });
   ctx.stroke();
   ctx.setLineDash([]);
-  const moon = moonPosition(base);
-  const pos = altAz(moon.raDeg, moon.decDeg, base, LBT.latDeg, LBT.lonDeg);
   if (Number.isFinite(pos.alt) && pos.alt > 0) {
     const x = pad.l + ((base - start) / (ALT_PLOT_HOURS * 3600 * 1000)) * (w - pad.l - pad.r);
     const y = pad.t + (1 - clamp(pos.alt, 0, 90) / 90) * (h - pad.t - pad.b);
     drawMoonGlyph(ctx, x, y, moon.phase, 8);
-    ctx.fillStyle = "#f2b84b";
+    ctx.fillStyle = PLOT_COLORS.gold;
     ctx.font = "12px system-ui";
     ctx.fillText(`Moon ${fmt(moon.phase * 100, 0)}%`, x + 11, y + 4);
   }
 }
 
-function drawAltAzPlot(rows) {
+function drawAltAzPlot(rows, context, metrics, start) {
   const canvas = els.altAzCanvas;
   const { ctx, w, h } = setupCanvas(canvas);
   fillCanvas(ctx, w, h);
   const pad = { l: 42, r: 14, t: 26, b: 34 };
   const plotW = w - pad.l - pad.r;
   const plotH = h - pad.t - pad.b;
-  const base = selectedUtc();
-  const start = lbtNightWindowStart(base);
   const queued = sequenceTargets();
   const sequenceMode = state.meta.altitudeMode === "sequence";
   const targets = sequenceMode ? queued : uniqueTargets([...queued, ...rows.slice(0, 14)]);
   const selected = getTarget(selectedId);
   if (!sequenceMode && selected && !targets.some((t) => t.id === selected.id)) targets.unshift(selected);
 
-  ctx.strokeStyle = "#273443";
-  ctx.fillStyle = "#91a1aa";
+  ctx.strokeStyle = PLOT_COLORS.line;
+  ctx.fillStyle = PLOT_COLORS.muted;
   ctx.font = "12px system-ui";
   [0, 30, 60, 90].forEach((alt) => {
     const y = altAzY(alt, pad, h);
@@ -2423,7 +2428,7 @@ function drawAltAzPlot(rows) {
     ctx.stroke();
     ctx.fillText(["N", "E", "S", "W", "N"][az / 90], x - 5, h - 12);
   });
-  ctx.strokeStyle = "rgba(242,184,75,0.78)";
+  ctx.strokeStyle = "rgba(209,170,115,0.73)";
   ctx.lineWidth = 1.4;
   ctx.setLineDash([8, 6]);
   ctx.beginPath();
@@ -2437,7 +2442,7 @@ function drawAltAzPlot(rows) {
     const isSelected = target.id === selectedId;
     const isQueued = isTargetQueued(target.id);
     drawAltAzTrack(ctx, target, start, pad, w, h, priorityColor(target), isSelected ? 3.8 : isQueued ? 2.8 : 1.5, isQueued && !isSelected ? [8, 6] : []);
-    const m = metricsCache.get(target.id) || {};
+    const m = metrics.get(target.id) || {};
     if (Number.isFinite(m.alt) && (m.alt > 0 || (isQueued && sequenceMode))) {
       const x = altAzX(m.az, pad, w);
       const y = altAzY(Math.max(0, m.alt), pad, h);
@@ -2448,7 +2453,7 @@ function drawAltAzPlot(rows) {
       ctx.fill();
       ctx.globalAlpha = 1;
       if (isSelected) {
-        ctx.strokeStyle = "rgba(255,255,255,0.45)";
+        ctx.strokeStyle = "rgba(207,189,169,0.38)";
         ctx.lineWidth = 5;
         ctx.beginPath();
         ctx.arc(x, y, 10, 0, Math.PI * 2);
@@ -2456,17 +2461,17 @@ function drawAltAzPlot(rows) {
       }
       if (sequenceMode && isQueued) {
         const seqIdx = sequenceTargets().findIndex((t) => t.id === target.id);
-        ctx.fillStyle = "#edf4f7";
+        ctx.fillStyle = PLOT_COLORS.text;
         ctx.font = "11px system-ui";
         ctx.fillText(String(seqIdx + 1), Math.min(x + 6, w - pad.r - 10), Math.max(y - 6, pad.t + 12));
       }
     }
   });
-  drawMoonAltAz(ctx, start, base, pad, w, h);
-  ctx.strokeStyle = "#edf4f7";
+  drawMoonAltAz(ctx, start, context, pad, w, h);
+  ctx.strokeStyle = PLOT_COLORS["plot-frame"];
   ctx.lineWidth = 1;
   ctx.strokeRect(pad.l, pad.t, plotW, plotH);
-  ctx.fillStyle = "#91a1aa";
+  ctx.fillStyle = PLOT_COLORS.muted;
   ctx.font = "12px system-ui";
   ctx.fillText("Azimuth", pad.l + plotW / 2 - 22, h - 2);
   ctx.save();
@@ -2515,7 +2520,7 @@ function drawSegmentedAltAzLine(ctx, points, color, width, dash) {
   ctx.setLineDash([]);
 }
 
-function drawMoonAltAz(ctx, start, base, pad, w, h) {
+function drawMoonAltAz(ctx, start, { moon, moonAltAz: pos }, pad, w, h) {
   const points = moonAltitudeTrack(start).map((pos) => {
     if (pos.alt > 0) return {
       az: mod(pos.az, 360),
@@ -2524,14 +2529,12 @@ function drawMoonAltAz(ctx, start, base, pad, w, h) {
     };
     return null;
   });
-  drawSegmentedAltAzLine(ctx, points, "rgba(242,184,75,0.82)", 2.2, [5, 6]);
-  const moon = moonPosition(base);
-  const pos = altAz(moon.raDeg, moon.decDeg, base, LBT.latDeg, LBT.lonDeg);
+  drawSegmentedAltAzLine(ctx, points, "rgba(209,170,115,0.82)", 2.2, [5, 6]);
   if (Number.isFinite(pos.alt) && pos.alt > 0) {
     const x = altAzX(pos.az, pad, w);
     const y = altAzY(pos.alt, pad, h);
     drawMoonGlyph(ctx, x, y, moon.phase, 7.5);
-    ctx.fillStyle = "#f2b84b";
+    ctx.fillStyle = PLOT_COLORS.gold;
     ctx.font = "12px system-ui";
     ctx.fillText("Moon", Math.min(x + 9, w - pad.r - 40), y - 8);
   }
@@ -2557,34 +2560,34 @@ function uniqueTargets(targets) {
   return out;
 }
 
-function drawSkyPlot(rows) {
+function drawSkyPlot(rows, context, metrics) {
   const canvas = els.skyCanvas;
   const { ctx, w, h } = setupCanvas(canvas);
   fillCanvas(ctx, w, h);
   const cx = w / 2;
   const cy = h / 2 + 8;
   const r = Math.min(w, h) * 0.42;
-  ctx.strokeStyle = "#273443";
+  ctx.strokeStyle = PLOT_COLORS.line;
   ctx.lineWidth = 1;
   [0.33, 0.66, 1].forEach((f) => {
     ctx.beginPath();
     ctx.arc(cx, cy, r * f, 0, Math.PI * 2);
     ctx.stroke();
   });
-  ctx.strokeStyle = "rgba(242,184,75,0.85)";
+  ctx.strokeStyle = "rgba(209,170,115,0.76)";
   ctx.lineWidth = 1.5;
   ctx.setLineDash([8, 6]);
   ctx.beginPath();
   ctx.arc(cx, cy, r * (1 - 30 / 90), 0, Math.PI * 2);
   ctx.stroke();
   ctx.setLineDash([]);
-  ctx.fillStyle = "#91a1aa";
+  ctx.fillStyle = PLOT_COLORS.muted;
   ctx.font = "12px system-ui";
   [["N", 0, -1], ["E", -1, 0], ["S", 0, 1], ["W", 1, 0]].forEach(([lab, dx, dy]) => {
     ctx.fillText(lab, cx + dx * (r + 10) - 4, cy + dy * (r + 14) + 4);
   });
   const skyPoint = (target, options = {}) => {
-    const m = metricsCache.get(target.id) || {};
+    const m = metrics.get(target.id) || {};
     if (!Number.isFinite(m.alt) || (!options.includeBelow && m.alt <= 0)) return null;
     const plottedAlt = options.includeBelow ? clamp(m.alt, 0, 90) : m.alt;
     const rr = r * (1 - plottedAlt / 90);
@@ -2596,7 +2599,7 @@ function drawSkyPlot(rows) {
     return point ? { ...point, sequenceIndex: item.targetIndex } : null;
   }).filter(Boolean);
   if (sequencePoints.length > 1) {
-    ctx.strokeStyle = "rgba(120,174,247,0.82)";
+    ctx.strokeStyle = "rgba(149,170,199,0.82)";
     ctx.lineWidth = 2.5;
     ctx.setLineDash([]);
     ctx.beginPath();
@@ -2606,7 +2609,7 @@ function drawSkyPlot(rows) {
     ctx.stroke();
   }
   rows.slice(0, 80).forEach((target) => {
-    const m = metricsCache.get(target.id) || {};
+    const m = metrics.get(target.id) || {};
     if (!Number.isFinite(m.alt) || m.alt <= 0) return;
     const rr = r * (1 - m.alt / 90);
     const theta = rad(m.az);
@@ -2619,49 +2622,46 @@ function drawSkyPlot(rows) {
     ctx.arc(x, y, isSelected ? 7 : isQueued ? 5 : 3, 0, Math.PI * 2);
     ctx.fill();
     if (isSelected || isQueued) {
-      ctx.strokeStyle = isSelected ? "rgba(242,184,75,0.35)" : "rgba(120,174,247,0.35)";
+      ctx.strokeStyle = isSelected ? "rgba(209,170,115,0.33)" : "rgba(149,170,199,0.35)";
       ctx.lineWidth = 5;
       ctx.beginPath();
       ctx.arc(x, y, isSelected ? 12 : 9, 0, Math.PI * 2);
       ctx.stroke();
     }
   });
-  drawMoonSkyMarker(ctx, cx, cy, r);
+  drawMoonSkyMarker(ctx, cx, cy, r, context);
   sequencePoints.forEach((p) => {
     ctx.fillStyle = "#071014";
     ctx.globalAlpha = p.below ? 0.48 : 1;
-    ctx.strokeStyle = p.below ? "rgba(145,161,170,0.95)" : priorityColor(p.target);
+    ctx.strokeStyle = p.below ? "rgba(179,169,159,0.90)" : priorityColor(p.target);
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.arc(p.x, p.y, 9, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
     ctx.globalAlpha = 1;
-    ctx.fillStyle = "#edf4f7";
+    ctx.fillStyle = PLOT_COLORS.text;
     ctx.font = "11px system-ui";
     const label = String(p.sequenceIndex + 1);
     ctx.fillText(label, p.x - ctx.measureText(label).width / 2, p.y + 4);
   });
 }
 
-function drawMoonSkyMarker(ctx, cx, cy, r) {
-  const date = selectedUtc();
-  const moon = moonPosition(date);
-  const pos = altAz(moon.raDeg, moon.decDeg, date, LBT.latDeg, LBT.lonDeg);
+function drawMoonSkyMarker(ctx, cx, cy, r, { moon, moonAltAz: pos }) {
   if (!Number.isFinite(pos.alt) || pos.alt <= 0) return;
   const rr = r * (1 - pos.alt / 90);
   const theta = rad(pos.az);
   const x = cx - rr * Math.sin(theta);
   const y = cy - rr * Math.cos(theta);
   drawMoonGlyph(ctx, x, y, moon.phase, 8);
-  ctx.fillStyle = "#f2b84b";
+  ctx.fillStyle = PLOT_COLORS.gold;
   ctx.font = "11px system-ui";
   ctx.fillText("Moon", Math.min(x + 10, cx + r - 28), y - 8);
 }
 
 function drawMoonGlyph(ctx, x, y, illum, radius) {
   ctx.save();
-  ctx.fillStyle = "rgba(242,184,75,0.95)";
+  ctx.fillStyle = "rgba(209,170,115,0.88)";
   ctx.strokeStyle = "#071014";
   ctx.lineWidth = 2;
   ctx.beginPath();
@@ -2676,14 +2676,26 @@ function drawMoonGlyph(ctx, x, y, illum, radius) {
   ctx.restore();
 }
 
+function drawPlotTimeMarker(ctx, x, top, bottom) {
+  ctx.strokeStyle = PLOT_COLORS["plot-cursor"];
+  ctx.lineWidth = 1.5;
+  ctx.globalAlpha = 0.8;
+  ctx.setLineDash([]);
+  ctx.beginPath();
+  ctx.moveTo(x, top);
+  ctx.lineTo(x, bottom);
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+}
+
 function fillCanvas(ctx, w, h) {
-  ctx.fillStyle = "#0b1118";
+  ctx.fillStyle = PLOT_COLORS["plot-bg"];
   ctx.fillRect(0, 0, w, h);
 }
 
 function drawGrid(ctx, pad, w, h) {
-  ctx.strokeStyle = "#273443";
-  ctx.fillStyle = "#91a1aa";
+  ctx.strokeStyle = PLOT_COLORS.line;
+  ctx.fillStyle = PLOT_COLORS.muted;
   ctx.font = "14px system-ui";
   [0, 20, 40, 60, 80].forEach((alt) => {
     const y = pad.t + (1 - alt / 90) * (h - pad.t - pad.b);
@@ -2694,7 +2706,7 @@ function drawGrid(ctx, pad, w, h) {
     ctx.fillText(String(alt), 8, y + 4);
   });
   const yAirmass2 = pad.t + (1 - 30 / 90) * (h - pad.t - pad.b);
-  ctx.strokeStyle = "rgba(242,184,75,0.78)";
+  ctx.strokeStyle = "rgba(209,170,115,0.73)";
   ctx.lineWidth = 1.5;
   ctx.setLineDash([8, 6]);
   ctx.beginPath();
@@ -2771,19 +2783,19 @@ function drawAtmAltPaCanvas(model) {
   const xFor = (date) => pad.l + (date - start) / (ALT_PLOT_HOURS * 3600 * 1000) * (w - pad.l - pad.r);
   const altY = (alt) => pad.t + (1 - clamp(alt, 0, 90) / 90) * (h - pad.t - pad.b);
   const paY = (pa) => pad.t + (1 - (wrap180(pa) + 180) / 360) * (h - pad.t - pad.b);
-  drawSimpleSeries(ctx, rows, (r) => xFor(r.date), (r) => altY(r.alt), "#ff3333", 2.2, []);
-  drawSimpleSeries(ctx, rows, (r) => xFor(r.date), (r) => paY(r.pa), "#0070c0", 2, []);
-  drawSimpleSeries(ctx, rows, (r) => xFor(r.date), (r) => paY(r.pa + 180), "#0070c0", 1.6, [7, 5]);
+  drawSimpleSeries(ctx, rows, (r) => xFor(r.date), (r) => altY(r.alt), "#d69189", 2.2, []);
+  drawSimpleSeries(ctx, rows, (r) => xFor(r.date), (r) => paY(r.pa), "#8aa4c4", 2, []);
+  drawSimpleSeries(ctx, rows, (r) => xFor(r.date), (r) => paY(r.pa + 180), "#8aa4c4", 1.6, [7, 5]);
   drawSelectedTimeMarker(ctx, pad, w, h, start);
-  ctx.fillStyle = ATM_AXIS_TEXT;
+  ctx.fillStyle = PLOT_COLORS.muted;
   ctx.font = "12px system-ui";
   [0, 30, 60, 90].forEach((v) => ctx.fillText(String(v), 12, altY(v) + 4));
   [0, 180].forEach((v) => {
     const y = clamp(paY(v) + 4, pad.t + 10, h - pad.b - 4);
     ctx.fillText(String(v), w - pad.r + 8, y);
   });
-  drawRotatedAtmLabel(ctx, "Altitude (deg)", 18, pad.t + (h - pad.t - pad.b) / 2 + 34, ATM_AXIS_TEXT);
-  drawRotatedAtmLabel(ctx, "PA (deg)", w - 10, pad.t + (h - pad.t - pad.b) / 2 + 20, ATM_AXIS_TEXT);
+  drawRotatedAtmLabel(ctx, "Altitude (deg)", 18, pad.t + (h - pad.t - pad.b) / 2 + 34, PLOT_COLORS.muted);
+  drawRotatedAtmLabel(ctx, "PA (deg)", w - 10, pad.t + (h - pad.t - pad.b) / 2 + 20, PLOT_COLORS.muted);
   drawAtmTimeTicks(ctx, pad, w, h, start);
 }
 
@@ -2803,17 +2815,17 @@ function drawAtmDispTimeCanvas(model) {
   waves.forEach((wave, idx) => {
     drawSimpleSeries(ctx, rows, (r) => xFor(r.date), (r) => yFor(differentialRefractionArcsec(wave, model.guide, clamp(90 - r.alt, 0, 88))), atmWaveColor(idx), 1.8, []);
   });
-  ctx.strokeStyle = "rgba(80,80,80,0.8)";
+  ctx.strokeStyle = "rgba(179,169,159,0.48)";
   ctx.lineWidth = 1;
   ctx.beginPath();
   ctx.moveTo(pad.l, yFor(0));
   ctx.lineTo(w - pad.r, yFor(0));
   ctx.stroke();
   drawSelectedTimeMarker(ctx, pad, w, h, start);
-  ctx.fillStyle = ATM_AXIS_TEXT;
+  ctx.fillStyle = PLOT_COLORS.muted;
   ctx.font = "12px system-ui";
   [-3, -2, -1, 0, 1, 2, 3].forEach((v) => ctx.fillText(String(v), 14, yFor(v) + 4));
-  drawRotatedAtmLabel(ctx, "Dispersion (arcsec) relative to Guide wav", 16, pad.t + (h - pad.t - pad.b) / 2 + 104, ATM_AXIS_TEXT);
+  drawRotatedAtmLabel(ctx, "Dispersion (arcsec) relative to Guide wav", 16, pad.t + (h - pad.t - pad.b) / 2 + 104, PLOT_COLORS.muted);
   drawAtmTimeTicks(ctx, pad, w, h, start);
 }
 
@@ -2840,7 +2852,7 @@ function drawAtmCanvas(model) {
   ctx.beginPath();
   ctx.rect(pad.l, pad.t, w - pad.l - pad.r, h - pad.t - pad.b);
   ctx.clip();
-  ctx.strokeStyle = "rgba(237,244,247,0.72)";
+  ctx.strokeStyle = PLOT_COLORS.muted;
   ctx.lineWidth = 1.5;
   [-model.slitWidth / 2, 0, model.slitWidth / 2].forEach((off) => {
     ctx.beginPath();
@@ -2848,7 +2860,7 @@ function drawAtmCanvas(model) {
     ctx.lineTo(w - pad.r, yFor(off));
     ctx.stroke();
   });
-  ctx.strokeStyle = "#7030a0";
+  ctx.strokeStyle = "#ab8fc2";
   ctx.lineWidth = 1.6;
   ctx.beginPath();
   rows.forEach((row, idx) => {
@@ -2871,14 +2883,14 @@ function drawAtmCanvas(model) {
   });
   ctx.restore();
   drawAtmOrientationInset(ctx, w - 92, pad.t + 18, model);
-  ctx.fillStyle = ATM_AXIS_TEXT;
+  ctx.fillStyle = PLOT_COLORS.muted;
   ctx.font = "12px system-ui";
   [-3, -2, -1, 0, 1, 2, 3].forEach((v) => {
     ctx.fillText(String(v), xFor(v) - 4, h - 14);
     ctx.fillText(String(v), 18, yFor(v) + 4);
   });
   ctx.fillText("Along the slit (arcsec)", pad.l + (w - pad.l - pad.r) / 2 - 56, h - 2);
-  drawRotatedAtmLabel(ctx, "Across the slit (arcsec)", 14, pad.t + (h - pad.t - pad.b) / 2 + 62, ATM_AXIS_TEXT);
+  drawRotatedAtmLabel(ctx, "Across the slit (arcsec)", 14, pad.t + (h - pad.t - pad.b) / 2 + 62, PLOT_COLORS.muted);
 }
 
 function drawDispersionChart(ctx, model, x0, y0, width, height) {
@@ -2989,7 +3001,7 @@ function drawAtmLossCanvas(model) {
   });
   const xFor = (angstrom) => pad.l + (angstrom - 3000) / (10000 - 3000) * (w - pad.l - pad.r);
   const yFor = (frac) => pad.t + (1 - clamp(frac, 0, 1)) * (h - pad.t - pad.b);
-  ctx.strokeStyle = "#edf4f7";
+  ctx.strokeStyle = PLOT_COLORS.text;
   ctx.lineWidth = 2;
   ctx.setLineDash([]);
   ctx.beginPath();
@@ -3000,20 +3012,20 @@ function drawAtmLossCanvas(model) {
   });
   ctx.stroke();
   rows.forEach((row) => {
-    ctx.fillStyle = "#edf4f7";
+    ctx.fillStyle = PLOT_COLORS.text;
     ctx.beginPath();
     ctx.arc(xFor(row.angstrom), yFor(row.fraction), 3, 0, Math.PI * 2);
     ctx.fill();
   });
-  ctx.fillStyle = ATM_AXIS_TEXT;
+  ctx.fillStyle = PLOT_COLORS.muted;
   ctx.font = "12px system-ui";
   [0, 0.2, 0.4, 0.6, 0.8, 1].forEach((v) => ctx.fillText(v.toFixed(1), 12, yFor(v) + 4));
   [3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000].forEach((wave) => ctx.fillText(String(wave), xFor(wave) - 14, h - 14));
   ctx.fillText("Wavelength (Ang)", pad.l + (w - pad.l - pad.r) / 2 - 48, h - 2);
-  drawRotatedAtmLabel(ctx, "Fraction entering slit", 14, pad.t + (h - pad.t - pad.b) / 2 + 54, ATM_AXIS_TEXT);
+  drawRotatedAtmLabel(ctx, "Fraction entering slit", 14, pad.t + (h - pad.t - pad.b) / 2 + 54, PLOT_COLORS.muted);
 }
 
-function drawAtmFrame(ctx, pad, w, h, background = ATM_PLOT_BG) {
+function drawAtmFrame(ctx, pad, w, h, background = PLOT_COLORS["plot-bg"]) {
   const plotW = w - pad.l - pad.r;
   const plotH = h - pad.t - pad.b;
   ctx.fillStyle = background;
@@ -3034,9 +3046,9 @@ function drawAtmFrame(ctx, pad, w, h, background = ATM_PLOT_BG) {
     ctx.lineTo(x, h - pad.b);
     ctx.stroke();
   }
-  ctx.strokeStyle = ATM_BORDER;
+  ctx.strokeStyle = PLOT_COLORS["plot-frame"];
   ctx.strokeRect(pad.l, pad.t, plotW, plotH);
-  ctx.fillStyle = ATM_AXIS_TEXT;
+  ctx.fillStyle = PLOT_COLORS.muted;
   ctx.font = "12px system-ui";
 }
 
@@ -3148,9 +3160,9 @@ function samplePolylineByArcLength(points, count) {
 function drawAtmOrientationInset(ctx, x, y, model) {
   const len = 42;
   const vectors = [
-    { pa: model.pa, color: "#ff3333" },
-    { pa: model.slit, color: "#00a651" },
-    { pa: model.pa + 90, color: "#7030a0" }
+    { pa: model.pa, color: "#d69189" },
+    { pa: model.slit, color: "#8eae87" },
+    { pa: model.pa + 90, color: "#ab8fc2" }
   ];
   vectors.forEach((v) => {
     const theta = rad(v.pa);
@@ -3176,17 +3188,11 @@ function atmTimeRows(target) {
 
 function drawSelectedTimeMarker(ctx, pad, w, h, start) {
   const x = pad.l + (selectedUtc() - start) / (ALT_PLOT_HOURS * 3600 * 1000) * (w - pad.l - pad.r);
-  ctx.strokeStyle = "rgba(90,90,90,0.75)";
-  ctx.lineWidth = 1;
-  ctx.setLineDash([]);
-  ctx.beginPath();
-  ctx.moveTo(x, pad.t);
-  ctx.lineTo(x, h - pad.b);
-  ctx.stroke();
+  drawPlotTimeMarker(ctx, x, pad.t, h - pad.b);
 }
 
 function drawAtmTimeTicks(ctx, pad, w, h, start) {
-  ctx.fillStyle = ATM_AXIS_TEXT;
+  ctx.fillStyle = PLOT_COLORS.muted;
   ctx.font = "12px system-ui";
   for (let step = 0; step <= ALT_PLOT_HOURS; step += 2) {
     const date = new Date(start.getTime() + step * 3600 * 1000);
@@ -3209,11 +3215,11 @@ function waveColor(idx) {
 }
 
 function atmWaveColor(idx) {
-  return ["#7030a0", "#3498db", "#00b050", "#d7a211", "#ff3333", "#c00000", "#666666"][idx % 7];
+  return ["#ab8fc2", "#809fbe", "#87aa85", "#c6a575", "#d69189", "#b97970", "#a09791"][idx % 7];
 }
 
 function atmSeeingColor(idx) {
-  return ["#a46eea", "#58a6ff", "#66d17a", "#ff5c5c"][idx % 4];
+  return ["#ad92c2", "#8aa9cf", PLOT_COLORS.green, "#d18f85"][idx % 4];
 }
 
 function slitThroughputFraction(offsetArcsec, seeingFwhm, slitWidth) {
@@ -3247,8 +3253,8 @@ function plotSeries(ctx, rows, xFor, yFor, key, color, width, dash) {
 
 function drawChartSeeingCircles(ctx, waves, xFor, yFor, model, slitDelta, zDeg, yPixelsPerArcsec) {
   const radius = Math.max(4, model.seeing * yPixelsPerArcsec / 2);
-  ctx.fillStyle = "rgba(102,209,122,0.08)";
-  ctx.strokeStyle = "rgba(102,209,122,0.88)";
+  ctx.fillStyle = "rgba(161,184,137,0.08)";
+  ctx.strokeStyle = "rgba(161,184,137,0.88)";
   ctx.lineWidth = 2;
   ctx.setLineDash([]);
   waves.forEach((wave) => {

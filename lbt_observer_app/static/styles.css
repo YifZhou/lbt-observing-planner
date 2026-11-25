@@ -1,20 +1,25 @@
 :root {
   color-scheme: dark;
-  --bg: #0b0f14;
-  --bg2: #111821;
-  --panel: #141c25;
-  --panel2: #18222d;
-  --line: #273443;
-  --line2: #385063;
-  --text: #edf4f7;
-  --muted: #91a1aa;
-  --dim: #657782;
-  --teal: #3dc7b5;
-  --gold: #f2b84b;
-  --red: #ec6a5d;
-  --green: #66d17a;
-  --blue: #78aef7;
-  --ink: #071014;
+  accent-color: var(--teal);
+  --bg: #111012;
+  --bg2: #151416;
+  --panel: #1b191a;
+  --panel2: #211e20;
+  --input: #141315;
+  --line: #393335;
+  --line2: #635653;
+  --text: #ddd2c3;
+  --muted: #b3a99f;
+  --dim: #998f87;
+  --teal: #86b1a4;
+  --gold: #d1aa73;
+  --red: #d69189;
+  --green: #a1b889;
+  --blue: #95aac7;
+  --focus: #b3a18e;
+  --plot-bg: #111012;
+  --plot-frame: #685c56;
+  --plot-cursor: #cfbda9;
   --shadow: 0 18px 50px rgba(0, 0, 0, 0.28);
   font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
@@ -47,7 +52,7 @@ select,
 input,
 textarea {
   color: var(--text);
-  background: #0e151d;
+  background: var(--input);
   border: 1px solid var(--line);
   border-radius: 6px;
 }
@@ -65,11 +70,11 @@ textarea:hover {
   border-color: var(--line2);
 }
 
-button:focus,
-select:focus,
-input:focus,
-textarea:focus {
-  outline: 2px solid rgba(61, 199, 181, 0.35);
+button:focus-visible,
+select:focus-visible,
+input:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--focus);
   outline-offset: 1px;
 }
 
@@ -106,7 +111,7 @@ label.check {
   justify-content: space-between;
   gap: 18px;
   padding: 12px 18px;
-  background: #0d131a;
+  background: var(--bg2);
   border-bottom: 1px solid var(--line);
 }
 
@@ -123,8 +128,8 @@ label.check {
   display: grid;
   place-items: center;
   border-radius: 6px;
-  background: linear-gradient(180deg, #99a0b9 0%, #687180 45%, #14262a 100%);
-  border: 1px solid rgba(237, 244, 247, 0.18);
+  background: linear-gradient(180deg, #4c4342, #2b2527 63%, #1b1a1b);
+  border: 1px solid var(--line2);
   overflow: hidden;
 }
 
@@ -136,39 +141,39 @@ label.check {
 
 .logoDoor,
 .logoPier {
-  fill: #eef1e8;
+  fill: #a99b88;
   stroke: rgba(7, 16, 20, 0.32);
   stroke-width: 0.8;
 }
 
 .logoPier {
-  fill: #f7f8ef;
+  fill: #b3a38f;
 }
 
 .logoBridge {
-  fill: #d7d3bd;
+  fill: #938371;
 }
 
 .logoMirror {
-  fill: #f7fbff;
-  stroke: #26323a;
+  fill: #bfb19e;
+  stroke: #3f3532;
   stroke-width: 1.1;
 }
 
 .logoMirrorLine {
   fill: none;
-  stroke: #5f7583;
+  stroke: #5b4e48;
   stroke-width: 1.3;
   stroke-linecap: round;
 }
 
 .logoBase {
-  fill: #6f8e81;
+  fill: #6d7764;
 }
 
 .logoTrees {
   fill: none;
-  stroke: #162622;
+  stroke: #2b3027;
   stroke-width: 2.2;
   stroke-linecap: round;
   stroke-linejoin: round;
@@ -248,7 +253,7 @@ h2 {
   padding: 0 10px;
   border: 1px solid var(--line);
   border-radius: 6px;
-  background: #101720;
+  background: var(--input);
 }
 
 .timeReadout span {
@@ -267,15 +272,20 @@ input[type="range"] {
   padding: 0;
 }
 
+#sliderPreview {
+  color: var(--gold);
+  font-variant-numeric: tabular-nums;
+}
+
 .primaryBtn {
-  background: var(--teal);
-  color: var(--ink);
-  border-color: transparent;
+  background: #23332f;
+  color: var(--teal);
+  border-color: #556a61;
   font-weight: 700;
 }
 
 .iconBtn {
-  background: #121b24;
+  background: var(--bg2);
 }
 
 .shell {
@@ -408,9 +418,9 @@ input[type="range"] {
 }
 
 .plotModeTabs button.active {
-  color: #081017;
+  color: var(--teal);
   border-color: var(--teal);
-  background: var(--teal);
+  background: #23332f;
 }
 
 .tabs {
@@ -424,7 +434,7 @@ input[type="range"] {
   align-items: center;
   width: 100%;
   min-width: 0;
-  background: #0f1720;
+  background: var(--input);
 }
 
 .tabs strong {
@@ -435,7 +445,7 @@ input[type="range"] {
 
 .tabs button.active {
   border-color: var(--teal);
-  background: rgba(61, 199, 181, 0.12);
+  background: rgba(134, 177, 164, 0.11);
 }
 
 .tabs span {
@@ -464,7 +474,7 @@ input[type="range"] {
 
 .toolTabs button.active {
   border-color: var(--gold);
-  background: rgba(242, 184, 75, 0.12);
+  background: rgba(209, 170, 115, 0.12);
 }
 
 .dataActions button:first-child,
@@ -542,8 +552,8 @@ input[type="range"] {
   overflow: auto;
   margin: 0;
   padding: 10px;
-  color: #c9d7de;
-  background: #080d12;
+  color: var(--text);
+  background: var(--input);
   border: 1px solid var(--line);
   border-radius: 6px;
   white-space: pre-wrap;
@@ -645,7 +655,7 @@ table {
 th,
 td {
   padding: 9px 10px;
-  border-bottom: 1px solid #202c37;
+  border-bottom: 1px solid var(--line);
   text-align: left;
   white-space: nowrap;
 }
@@ -660,7 +670,7 @@ th {
   position: sticky;
   top: 0;
   z-index: 1;
-  background: #101820;
+  background: var(--bg2);
   color: var(--muted);
   font-size: 11px;
   text-transform: uppercase;
@@ -695,7 +705,11 @@ tbody tr {
 
 tbody tr:hover,
 tbody tr.selected {
-  background: rgba(61, 199, 181, 0.1);
+  background: rgba(134, 177, 164, 0.10);
+}
+
+tbody tr.selected td:first-child {
+  box-shadow: inset 3px 0 0 var(--teal);
 }
 
 tbody tr.dropTarget {
@@ -711,7 +725,7 @@ tbody tr.dropTarget {
 .coordCell,
 .numericCell,
 .priorityInput {
-  color: #c9d7de;
+  color: var(--text);
   font-family: "SFMono-Regular", "Roboto Mono", "Cascadia Mono", ui-monospace, monospace;
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum";
@@ -727,15 +741,17 @@ tbody tr.dropTarget {
 }
 
 .warningCell.soft {
-  --warn-bg: rgba(244, 174, 190, 0.18);
+  --warn-bg: rgba(186, 137, 157, 0.16);
 }
 
 .warningCell.warn {
-  --warn-bg: rgba(255, 199, 0, 0.34);
+  --warn-bg: rgba(209, 170, 115, 0.19);
+  box-shadow: inset 2px 0 0 var(--gold);
 }
 
 .warningCell.bad {
-  --warn-bg: rgba(255, 102, 121, 0.48);
+  --warn-bg: rgba(214, 145, 137, 0.23);
+  box-shadow: inset 3px 0 0 var(--red);
 }
 
 .warningCell {
@@ -770,22 +786,21 @@ tbody tr.dropTarget {
   min-height: 24px;
   border-radius: 999px;
   padding: 0 8px;
-  color: #061016;
-  background: var(--gold);
+  --badge-color: var(--gold);
   font-size: 12px;
   font-weight: 700;
 }
 
 .badge.observed {
-  background: var(--green);
+  --badge-color: var(--green);
 }
 
 .badge.skip {
-  background: var(--red);
+  --badge-color: var(--red);
 }
 
 .badge.queued {
-  background: var(--blue);
+  --badge-color: var(--blue);
 }
 
 .warningBadges {
@@ -803,21 +818,29 @@ tbody tr.dropTarget {
   padding: 0 7px;
   font-size: 11px;
   font-weight: 700;
-  color: #061016;
-  background: #95a7b2;
+  --badge-color: var(--muted);
   white-space: nowrap;
 }
 
 .warnBadge.warn {
-  background: var(--gold);
+  --badge-color: var(--gold);
 }
 
 .warnBadge.bad {
-  background: var(--red);
+  --badge-color: var(--red);
 }
 
 .warnBadge.info {
-  background: var(--blue);
+  --badge-color: var(--blue);
+}
+
+.badge,
+.warnBadge {
+  color: var(--badge-color);
+  background: var(--input);
+  border: 1px solid var(--line2);
+  background: color-mix(in srgb, var(--badge-color) 13%, var(--input));
+  border-color: color-mix(in srgb, var(--badge-color) 45%, var(--input));
 }
 
 .targetOk {
@@ -869,7 +892,7 @@ tbody tr.dropTarget {
 
 .statusButtons button.active {
   border-color: var(--teal);
-  background: rgba(61, 199, 181, 0.14);
+  background: rgba(134, 177, 164, 0.14);
 }
 
 .sequence {
@@ -883,7 +906,7 @@ tbody tr.dropTarget {
   padding: 8px;
   border: 1px solid var(--line);
   border-radius: 6px;
-  background: #0f1720;
+  background: var(--input);
 }
 
 .sequence li.dragging {
@@ -895,7 +918,7 @@ tbody tr.dropTarget {
 }
 
 .sequence li.sequenceOverhead {
-  background: #10161d;
+  background: var(--bg2);
   border-style: dashed;
 }
 
@@ -938,7 +961,7 @@ tbody tr.dropTarget {
   width: calc(100% + 28px);
   height: 160px;
   margin: 0 -14px;
-  background: #081017;
+  background: var(--input);
 }
 
 #sequencePanel {
@@ -979,12 +1002,12 @@ tbody tr.dropTarget {
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 4px 10px;
   text-align: left;
-  background: #0f1720;
+  background: var(--input);
 }
 
 .readmeIndexList button.active {
   border-color: var(--teal);
-  background: rgba(61, 199, 181, 0.12);
+  background: rgba(134, 177, 164, 0.11);
 }
 
 .readmeIndexList strong,
@@ -1020,8 +1043,8 @@ tbody tr.dropTarget {
   overflow: auto;
   margin: 0;
   padding: 12px;
-  color: #d9e4e9;
-  background: #081017;
+  color: var(--text);
+  background: var(--input);
   border: 1px solid var(--line);
   border-radius: 6px;
   white-space: pre-wrap;
@@ -1070,14 +1093,14 @@ tbody tr.dropTarget {
   padding: 6px;
   border: 1px solid var(--line);
   border-radius: 6px;
-  background: #111820;
+  background: var(--bg2);
 }
 
 .atmPlotCard figcaption {
   margin: 0 0 4px;
-  color: #edf4f7;
+  color: var(--text);
   font-size: 11px;
-  font-weight: 800;
+  font-weight: 700;
   letter-spacing: 0;
   text-align: center;
 }
@@ -1096,7 +1119,7 @@ tbody tr.dropTarget {
   padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: 6px;
-  background: #0f1720;
+  background: var(--input);
 }
 
 .atmStats b {
@@ -1113,7 +1136,7 @@ tbody tr.dropTarget {
   padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: 6px;
-  background: #0f1720;
+  background: var(--input);
 }
 
 .atmSlitSliderLabel span {
@@ -1158,7 +1181,7 @@ tbody tr.dropTarget {
   height: 300px;
   border: 1px solid var(--line);
   border-radius: 5px;
-  background: #0b1118;
+  background: var(--plot-bg);
 }
 
 #atmCanvas {
