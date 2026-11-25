@@ -37,20 +37,39 @@ from xml.etree import ElementTree as ET
 APP_DIR = Path(__file__).resolve().parent
 ROOT = APP_DIR.parent
 STATIC_DIR = APP_DIR / "static"
-DATA_ROOT = APP_DIR / "data"
-DATA_DIR = DATA_ROOT
-STATE_FILE = DATA_DIR / "state.json"
+RUNS_DIR = ROOT / "runs"
+OLD_DATA_DIR = APP_DIR / "data"
 RUN_NAME: str | None = None
 STATE_LOCK = RLock()
-WORKBOOK = ROOT / "Whittle_LBTO_Planner_Nov13_2025.xlsx"
-SCRAPER = ROOT / "lbt_selenium_extractor.py"
+WORKBOOK = ROOT / "reference" / "Whittle_LBTO_Planner_Nov13_2025.xlsx"
+SCRAPER = APP_DIR / "lbt_selenium_extractor.py"
 
 INSTRUMENT_SHEETS = {"SHARK-V", "MODS", "LUCI", "LBC", "PEPSI", "PEPSI BHB", "PEPSI (2)", "PEPSI Nov 16", "P-POL"}
 INSTRUMENT_ORDER = ["MODS", "SHARK-V", "LUCI", "LBC", "PEPSI", "P-POL"]
 
 
-def observations_dir() -> Path:
-    return DATA_DIR if RUN_NAME else ROOT
+def run_directories(name: str | None) -> tuple[Path, Path]:
+    """Return the state and input directories, including pre-reorganization runs."""
+    if name:
+        directory = RUNS_DIR / name
+        old_directory = OLD_DATA_DIR / "runs" / name
+        if not directory.exists() and old_directory.is_dir():
+            directory = old_directory
+        return directory, directory
+
+    directory = RUNS_DIR / "_legacy"
+    if not directory.exists() and (
+        (OLD_DATA_DIR / "state.json").is_file()
+        or (ROOT / "Example_Readmes").is_dir()
+        or any(ROOT.glob("lbt_targets_*"))
+        or any(ROOT.glob("readme_files_*"))
+    ):
+        return OLD_DATA_DIR, ROOT
+    return directory, directory
+
+
+DATA_DIR, INPUT_DIR = run_directories(None)
+STATE_FILE = DATA_DIR / "state.json"
 
 
 def run_name(value: str) -> str:
@@ -364,7 +383,7 @@ def parse_readme(path: Path) -> dict[str, Any]:
     return {
         "id": rid,
         "filename": path.name,
-        "path": str(path.relative_to(observations_dir())),
+        "path": str(path.relative_to(INPUT_DIR)),
         "projectId": project,
         "title": title,
         "instrument": instrument,
@@ -514,7 +533,7 @@ def normalize_target_key(value: Any) -> str:
 
 def read_readmes() -> list[dict[str, Any]]:
     files: list[Path] = []
-    root = observations_dir()
+    root = INPUT_DIR
     for directory in [root / "Example_Readmes", *root.glob("readme_files_*")]:
         if directory.exists() and directory.is_dir():
             files.extend(sorted(directory.glob("*.readme")))
@@ -558,7 +577,7 @@ def source_rank(value: Any) -> tuple[int, str]:
 
 def read_targets_from_scraper_files() -> list[dict[str, Any]]:
     targets: list[dict[str, Any]] = []
-    root = observations_dir()
+    root = INPUT_DIR
     for path in sorted(root.glob("lbt_targets_*.json")):
         try:
             data = json.loads(path.read_text())
@@ -1024,7 +1043,7 @@ class Handler(SimpleHTTPRequestHandler):
             try:
                 result = subprocess.run(
                     [sys.executable, str(SCRAPER), date],
-                    cwd=observations_dir(),
+                    cwd=INPUT_DIR,
                     capture_output=True,
                     text=True,
                     timeout=600,
@@ -1048,14 +1067,14 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 def main() -> None:
-    global RUN_NAME, DATA_DIR, STATE_FILE
+    global RUN_NAME, DATA_DIR, INPUT_DIR, STATE_FILE
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--run", metavar="NAME", type=run_name, help="create or resume a named observing run")
     args = parser.parse_args()
     RUN_NAME = args.run
-    DATA_DIR = DATA_ROOT / "runs" / RUN_NAME if RUN_NAME else DATA_ROOT
+    DATA_DIR, INPUT_DIR = run_directories(RUN_NAME)
     STATE_FILE = DATA_DIR / "state.json"
 
     run_lock = lock_named_run() if RUN_NAME else nullcontext()

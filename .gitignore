@@ -34,7 +34,8 @@ ENV/
 *.tmp
 *.log
 
-# Local app state and generated observing data
+# Local observing runs and legacy app data
+/runs/
 lbt_observer_app/data/
 lbt_targets_*.json
 lbt_targets_*.csv
@@ -42,6 +43,7 @@ readme_files_*/
 download_summary.txt
 
 # Local reference material and private observing inputs
+/reference/
 Whittle_LBTO_Planner_*.xlsx
 *.xls
 *.xlsx

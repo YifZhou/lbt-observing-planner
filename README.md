@@ -29,10 +29,12 @@ The app is designed for observers who need to make fast decisions during a night
 ## Repository Contents
 
 ```text
-lbt_selenium_extractor.py        OSURC queue scraper
-lbt_observer_app/server.py       Local HTTP server and data loader
-lbt_observer_app/static/         Browser UI
-requirements.txt                 Optional scraper dependencies
+lbt_observer_app/server.py                  Local HTTP server and data loader
+lbt_observer_app/lbt_selenium_extractor.py    OSURC queue scraper
+lbt_observer_app/static/                    Browser UI
+runs/<name>/                                Local state, targets, and readmes
+reference/                                  Local observing reference material
+requirements.txt                           Optional scraper dependencies
 ```
 
 Generated target files, downloaded readmes, local run state, workbook files, and macOS/editor files are ignored by git.
@@ -77,9 +79,9 @@ python3 lbt_observer_app/server.py --run 2026b-run01 --port 8765
 
 Open [the planner](http://127.0.0.1:8765/), set the first observing date, and click **Update from OSURC**. The browser shows the active run next to the save status.
 
-Each named run stores its state, target files, and downloaded readmes in `lbt_observer_app/data/runs/<name>/`. Git ignores these folders. Use the same name to resume a run, or a fresh name to start another run from the same checkout. Run names start with a lowercase letter or digit and can contain up to 40 lowercase letters, digits, hyphens, or underscores.
+Each named run stores its `state.json`, target files, and downloaded readmes in `runs/<name>/`. Git ignores the entire `runs/` directory. Use the same name to resume a run, or a fresh name to start another run from the same checkout. Run names start with a lowercase letter or digit and can contain up to 40 lowercase letters, digits, hyphens, or underscores.
 
-If a server is already running on that port, stop it with `Ctrl+C`, then start the chosen run and reload the browser. Each named run can be open in one server at a time. Launching without `--run` opens the legacy workspace, which stores state in `lbt_observer_app/data/state.json` and reads scraper outputs from the repository root.
+If a server is already running on that port, stop it with `Ctrl+C`, then start the chosen run and reload the browser. Each named run can be open in one server at a time. Launching without `--run` opens the legacy workspace in `runs/_legacy/`. Existing checkouts can still open data in the previous layout when the corresponding new run folder is absent.
 
 ## Typical Workflow
 
