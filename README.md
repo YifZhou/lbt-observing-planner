@@ -2,29 +2,17 @@
 
 ![LBT Observing Planner target-planning interface](docs/observing-planner-overview.png)
 
-This tool is based on Prof. Mark Whittle's original LBTO planning spreadsheet. The web application preserves the spreadsheet's core observing workflow and calculations while adding OSURC scraping, readme/status management, interactive plots, and a browser-based sequence interface.
-
-The main planning view keeps the night context, instrument selection, target table, altitude/Alt-Az/sky plots, warnings, and observing sequence visible together. The screenshot shows a typical night-mode layout: the left column tracks the active instrument, run summary, local night information, and data actions; the center panel supports target filtering, warning review, and priority edits; the top plots show target visibility, Moon position, twilight, and queue highlighting; the right panel keeps the observing sequence and selected-target details available during real-time decisions.
-
-LBT Observing Planner is a local web application for planning and executing observations at the Large Binocular Telescope. It combines OSURC queue scraping, target review, readme inspection, altitude and sky visualization, observing queue management, atmospheric dispersion checks, and status exchange into one browser interface.
-
-The app is designed for observers who need to make fast decisions during a night. It keeps the target table, altitude plot, sky map, readmes, diagnostics, warning flags, and observing sequence in one local interface.
+The LBT Observing Planner is a local web app for preparing and carrying out observations at the Large Binocular Telescope. It builds on Prof. Mark Whittle's original LBTO planning spreadsheet. Use it to review target visibility and program instructions, organize a night's sequence, and keep track of observations between nights.
 
 ## Features
 
-- Load target lists from OSURC scraper outputs.
-- Run the OSURC Selenium scraper from the web app.
-- Inspect target readmes and take persistent observer notes.
-- Filter, sort, and manually reorder targets.
-- Filter targets by status, RA/Dec constraints, and warning flags.
-- Plot target altitude over a 14 hour night window centered on LBT midnight.
-- Shade civil, nautical, and astronomical twilight from the LBT location.
-- Show selected and queued targets in altitude and sky plots.
-- Connect queued targets in sky-map order.
-- Track an observing sequence with a timeline and cumulative visit time.
-- Mark targets todo, observed, or skipped.
-- Export and import observing status exchange files.
-- Compute atmospheric dispersion and slit alignment diagnostics.
+- Import OSURC target lists and program readmes for LBC, LUCI, MODS, PEPSI, and SHARK-VIS.
+- Filter targets by name, program, status, coordinates, and observing flags.
+- Inspect altitude, azimuth, Moon position, and twilight over a 14-hour window centered on LBT midnight.
+- Select targets from the sky map and follow their priority colors and sequence numbers.
+- Plan a sequence with visit durations, overheads, and editable target positions.
+- Save target notes and observing status per run, and exchange status files with collaborators.
+- Estimate atmospheric dispersion and slit losses for the selected target.
 
 ## Repository Contents
 
@@ -35,6 +23,7 @@ lbt_observer_app/static/                    Browser UI
 runs/<name>/                                Local state, targets, and readmes
 reference/                                  Local observing reference material
 requirements.txt                           Optional scraper dependencies
+tests/                                      Catalog and browser-logic regression tests
 ```
 
 Generated target files, downloaded readmes, local run state, workbook files, and macOS/editor files are ignored by git.
@@ -77,17 +66,17 @@ Choose a run name and start the server from the repository root.
 python3 lbt_observer_app/server.py --run 2026b-run01 --port 8765
 ```
 
-Open [the planner](http://127.0.0.1:8765/), set the first observing date, and click **Update from OSURC**. The browser shows the active run next to the save status.
+Open [the planner](http://127.0.0.1:8765/), select a time in the night you want to plan, and click **Update from OSURC**. The browser shows the active run next to the save status. The server uses the same Python environment for the scraper, so launch it from the environment where you installed the optional dependencies.
 
 Each named run stores its `state.json`, target files, and downloaded readmes in `runs/<name>/`. Git ignores the entire `runs/` directory. Use the same name to resume a run, or a fresh name to start another run from the same checkout. Run names start with a lowercase letter or digit and can contain up to 40 lowercase letters, digits, hyphens, or underscores.
 
-If a server is already running on that port, stop it with `Ctrl+C`, then start the chosen run and reload the browser. Each named run can be open in one server at a time. Launching without `--run` opens the legacy workspace in `runs/_legacy/`. Existing checkouts can still open data in the previous layout when the corresponding new run folder is absent.
+To switch runs on the same port, stop the server with `Ctrl+C`, start it with the new run name, and reload the browser. After Python changes, restart with the current run name and reload the browser. Each named run can be open in one server at a time. Launching without `--run` opens the legacy workspace in `runs/_legacy/`. Existing checkouts can still open data in the previous layout when the corresponding new run folder is absent.
 
 ## Typical Workflow
 
 1. Start the local server.
 2. Open the app in a browser.
-3. Click **Update from OSURC** to run the scraper for the selected date.
+3. Click **Update from OSURC** to import the selected night.
 4. For files generated outside the app, place them in the active run's data folder and click **Refresh local files**.
 5. Select an instrument.
 6. Review targets, warnings, altitude curves, sky locations, and readmes.
@@ -95,6 +84,20 @@ If a server is already running on that port, stop it with `Ctrl+C`, then start t
 8. Use the sequence timeline during the night.
 9. Mark observed targets as **Observed**.
 10. Export an exchange file when sharing status with collaborators.
+
+### OSURC refresh and priorities
+
+**Update from OSURC** uses the Tucson evening date of the selected LBT night. The confirmation shows the date in MST. A failed or empty scrape leaves the last successful catalog in place. **Refresh local files** reloads saved target and readme files without contacting OSURC.
+
+The default priority sort puts program and manual ranks in ascending order, followed by raw OSURC scores in descending order. Fresh imports update the upstream values and preserve manual priority overrides. The sky-map key shows the rank colors, with raw OSURC scores and targets without a rank shown in gray.
+
+### Sequence panel
+
+Queue a target with **Q** or the **Queue** button. Set the sequence start, or use **Use selected** to start at the time cursor. Add overheads with **+30m overhead**.
+
+Each sequence entry shows its target and program. Edit the queue number and press **Enter** to move a target to that position. The numbers count targets, so the overhead entries stay in their sequence slots during this type of move. You can also drag entries or use the **Up** and **Down** buttons.
+
+The **Sequence** mode in the Altitude panel shows visit bars over the night. Each sequence plot sizes its label column to the names it displays. Long Gaia and 2MASS IDs show their first 11 and last three characters separated by `...`. Hover over a bar for the full name and visit duration, or click it to select the target. The dashed curve in the larger plot shows the altitude of the target scheduled at the time cursor. Its full name appears when the curve is drawn.
 
 ## Keyboard Shortcuts
 
@@ -110,15 +113,16 @@ K / Up   Select previous visible target
 
 ## Target Filters
 
-The search box supports plain text and simple RA/Dec constraints:
+The search box matches text without regard to case. Use `|` for alternatives and prefix a term with `-` to exclude matching rows. Coordinate filters and exclusions apply to the full query.
 
 ```text
-OSU ra>10 dec<45
+nd | uva
+nd | uva -osu dec<45
 ra>=8 ra<14
 dec>-5
 ```
 
-RA constraints are in hours. Dec constraints are in degrees. The comparison precision is intentionally coarse enough for observing decisions.
+RA constraints are in hours. Dec constraints are in degrees.
 
 The **Flags** filter can show targets with any warning, no warning, or specific warning classes such as airmass, Moon, HA, or below-horizon flags.
 
@@ -134,19 +138,25 @@ Elevation = 3269 m
 
 Altitude and hour angle use a sidereal-time calculation and standard spherical astronomy formulae. Airmass uses the Kasten-Young approximation. Moon illumination is computed from the Sun-Moon elongation. Atmospheric dispersion follows the formula used in Prof. Whittle's planner, with the LBT elevation and a fixed 2 C atmosphere assumption.
 
+The **HA** warning uses the published hour-angle windows when available. **ΔT** estimates the time remaining after the planned visit, measured to the end of the current allowed window. For targets without a window, the calculation uses HA = +3 hours as a planning cutoff.
+
 The Moon warning combines Moon illumination, Moon altitude, and target-Moon separation. If a readme contains a minimum Moon angle requirement in recognizable text, that limit is also used.
 
 ## Data Privacy
 
-Do not commit generated target lists, downloaded readmes, exchange files, or local state. These files can contain active program details and observing status. The `.gitignore` file excludes them by default.
+Keep run data, downloaded readmes, exchange files, and observing documents out of commits. These files can contain active program details and observing status. Store them under `runs/`, which Git ignores.
 
 ## Development Notes
 
-Run a syntax check after editing:
+Run the syntax checks and regression tests from the repository root.
 
 ```bash
-python3 -m py_compile lbt_observer_app/server.py
+python3 -m py_compile lbt_observer_app/server.py lbt_observer_app/lbt_selenium_extractor.py
 node --check lbt_observer_app/static/app.js
+python3 -m unittest discover -s tests
+node --test tests/target_logic.test.js
 ```
+
+Run the Python tests in the scraper environment to include the Selenium fixtures.
 
 No build step is required. The server serves static HTML, CSS, and JavaScript directly.

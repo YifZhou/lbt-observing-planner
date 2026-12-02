@@ -8,7 +8,10 @@ let nightSampleCache = new Map();
 let targetTrackCache = new Map();
 const dateFormatters = new Map();
 const solarEventCache = new Map();
+const hourAngleWindowCache = new WeakMap();
 let renderedTableRows = [];
+let skyMarkers = [];
+const sequencePlotRows = new WeakMap();
 let saveTimer = null;
 let saveQueue = Promise.resolve();
 let refreshTask = null;
@@ -26,6 +29,7 @@ const ALT_PLOT_HOURS = 14;
 const ATM_DISPLAY_LIMIT_ARCSEC = 3;
 const ATM_WAVES_MICRON = [0.35, 0.45, 0.55, 0.65, 0.75, 0.85, 0.95];
 const PLOT_COLORS = {};
+const SKY_PRIORITY_COLORS = {};
 const ATM_GRID = "rgba(160,143,131,0.25)";
 const LBT_ELEVATION_M = 3269;
 const ATM_TEMP_C = 2;
@@ -34,8 +38,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   [
     "dateInput", "timeInput", "timeSlider", "sliderPreview", "timeMinusBtn", "timePlusBtn", "utTime", "lbtLocalTime", "observerLocalTime", "zoneInput", "nowBtn", "saveBtn", "rebuildBtn",
     "instrumentTabs", "searchInput", "statusFilter", "flagFilter", "targetLimit", "upOnly", "hideDone", "manualTargetBtn",
-    "nightStats", "summaryCards", "altCanvas", "altTargetsModeBtn", "altSequenceModeBtn", "altAzCanvas", "skyCanvas", "targetTable",
-    "targetCount", "plotTargetLabel", "selectedTitle", "selectedMeta", "warningBadges", "diagnosticsGrid",
+    "nightStats", "summaryCards", "altCanvas", "altitudeLegend", "altTargetsModeBtn", "altSequenceModeBtn", "altAzCanvas", "skyCanvas", "targetTable",
+    "targetCount", "plotTargetLabel", "plotQueueLabel", "selectedTitle", "selectedMeta", "warningBadges", "diagnosticsGrid",
     "queueBtn", "notesBox", "sequenceList", "clearSequenceBtn", "sequenceStartInput", "sequenceStartZone", "sequenceStartSelectedBtn", "addOverheadBtn",
     "readmeSelect", "readmeSummary", "readmeText", "stateStamp",
     "clearFiltersBtn", "exportStatusBtn", "fileInput", "importBtn",
@@ -53,8 +57,14 @@ document.addEventListener("DOMContentLoaded", async () => {
   ].forEach((id) => { els[id] = $(id); });
 
   const theme = getComputedStyle(document.documentElement);
-  for (const name of ["plot-bg", "plot-frame", "plot-cursor", "line", "text", "muted", "gold", "red", "green", "teal", "blue"]) {
+  for (const name of [
+    "plot-bg", "plot-frame", "plot-cursor", "line", "text", "muted", "gold", "red", "green", "teal", "blue",
+    "twilight-night", "twilight-astronomical", "twilight-nautical", "twilight-civil", "twilight-day"
+  ]) {
     PLOT_COLORS[name] = theme.getPropertyValue(`--${name}`).trim();
+  }
+  for (const name of ["red", "gold", "green", "teal", "blue", "muted"]) {
+    SKY_PRIORITY_COLORS[name] = theme.getPropertyValue(`--sky-${name}`).trim();
   }
   await loadState();
   els.searchInput.value = "";
@@ -96,7 +106,8 @@ function applyDefaults() {
   }
   state.meta.sortDir ||= "asc";
   state.meta.atm ||= {};
-  if (!state.meta.activeInstrument) {
+  if (!state.meta.activeInstrument ||
+      (state.meta.activeInstrument === "SHARK-V" && !state.targets.some((target) => target.instrument === "SHARK-V"))) {
     state.meta.activeInstrument = targetInstruments()[0] || "PEPSI";
   }
   state.targets.forEach((t, idx) => {
@@ -167,6 +178,11 @@ function wireEvents() {
   els.altTargetsModeBtn.addEventListener("click", () => setAltitudeMode("targets"));
   els.altSequenceModeBtn.addEventListener("click", () => setAltitudeMode("sequence"));
   els.altCanvas.addEventListener("click", handleAltitudeCanvasClick);
+  els.sequenceTimeline.addEventListener("click", (event) => selectPlannerTarget(sequencePlotRowAt(event)?.target?.id));
+  for (const canvas of [els.altCanvas, els.sequenceTimeline]) {
+    canvas.addEventListener("pointermove", updateSequencePlotTooltip);
+    canvas.addEventListener("pointerleave", () => canvas.removeAttribute("title"));
+  }
   els.altAzCanvas.addEventListener("click", handleAltAzCanvasClick);
   els.skyCanvas.addEventListener("click", handleSkyCanvasClick);
   els.searchInput.addEventListener("input", applyTargetFilters);
@@ -802,9 +818,11 @@ function renderTabs() {
   state.targets.forEach((t) => { counts[t.instrument] = (counts[t.instrument] || 0) + 1; });
   els.instrumentTabs.innerHTML = "";
   for (const inst of instruments()) {
+    if (inst === "SHARK-V" && !counts[inst]) continue;
     const btn = document.createElement("button");
     btn.className = inst === state.meta.activeInstrument && state.meta.activeView === "planner" ? "active" : "";
-    btn.innerHTML = `<strong>${escapeHtml(inst)}</strong><span>${counts[inst] || 0}</span>`;
+    const label = inst === "SHARK-V" ? "SHARK-VIS" : inst;
+    btn.innerHTML = `<strong>${escapeHtml(label)}</strong><span>${counts[inst] || 0}</span>`;
     btn.addEventListener("click", () => {
       state.meta.activeView = "planner";
       state.meta.activeInstrument = inst;
@@ -862,7 +880,10 @@ function visibleTargets() {
     const m = metricsCache.get(t.id) || {};
     if (query.terms.length) {
       const blob = [t.targetName, t.programName, t.partner, t.notes, t.raText, t.decText].join(" ").toLowerCase();
-      if (!query.terms.every((term) => blob.includes(term))) return false;
+      if (!query.terms.every(({ alternatives, exclude }) => {
+        const matches = alternatives.some((term) => blob.includes(term));
+        return exclude ? !matches : matches;
+      })) return false;
     }
     if (!passesCoordinateConstraints(t, query.constraints)) return false;
     if (els.hideDone?.checked && isDone(t)) return false;
@@ -901,10 +922,28 @@ function parseTargetQuery(raw) {
       constraints.push({ field: field.toLowerCase(), op, value: Number(value) });
       return " ";
     });
-  return {
-    terms: text.trim().toLowerCase().split(/\s+/).filter(Boolean),
-    constraints: constraints.filter((c) => Number.isFinite(c.value)),
-  };
+  const tokens = (text.toLowerCase().match(/-\||[^\s|]+|\|/g) || []).map((term) => {
+    // Keep signed coordinate text searchable.
+    const signedNumber = /^-\d+(?:[:.]\d+)*$/.test(term);
+    const exclude = term.startsWith("-") && term.length > 1 && !signedNumber;
+    return { text: exclude ? term.slice(1) : term, exclude };
+  });
+  const terms = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    const previous = tokens[index - 1];
+    const next = tokens[index + 1];
+    // A pipe joins adjacent positive terms into one group. Each group must pass.
+    if (token.text === "|" && !token.exclude &&
+        previous && !previous.exclude && previous.text !== "|" &&
+        next && !next.exclude && next.text !== "|") {
+      terms.at(-1).alternatives.push(next.text);
+      index += 1;
+    } else {
+      terms.push({ alternatives: [token.text], exclude: token.exclude });
+    }
+  }
+  return { terms, constraints: constraints.filter((c) => Number.isFinite(c.value)) };
 }
 
 function passesCoordinateConstraints(target, constraints) {
@@ -926,6 +965,16 @@ function compareTargets(a, b) {
   if (key === "score") return scoreTarget(b) - scoreTarget(a);
   let av = targetSortValue(a, key);
   let bv = targetSortValue(b, key);
+  if (key === "priority") {
+    const aScore = isOsurcScore(a);
+    const bScore = isOsurcScore(b);
+    // Keep rank values and raw scores separate, even when reversing a sort.
+    if (aScore !== bScore) return Number(aScore) - Number(bScore);
+    if (aScore) {
+      av = -av;
+      bv = -bv;
+    }
+  }
   if (typeof av === "string" || typeof bv === "string") {
     return dir * String(av ?? "").localeCompare(String(bv ?? ""));
   }
@@ -986,7 +1035,8 @@ function targetSortValue(t, key) {
   if (key in m) return m[key];
   if (key === "status") return effectiveTargetStatus(t);
   if (key === "partner") return partnerForTarget(t);
-  if (key === "priority" || key === "visitHours") return Number(t[key]);
+  if (key === "priority") return t.priority == null || t.priority === "" ? NaN : Number(t.priority);
+  if (key === "visitHours") return Number(t.visitHours);
   return t[key] || "";
 }
 
@@ -1080,10 +1130,10 @@ function renderTable(rows) {
       <td class="coordCell">${escapeHtml(raShort(target))}</td>
       <td class="coordCell">${escapeHtml(decShort(target))}</td>
       <td>${escapeHtml(target.programName || "")}</td>
-      <td class="numericCell"><input class="priorityInput" type="number" step="0.1" value="${escapeHtml(target.priority ?? "")}" title="Edit priority"></td>
+      <td class="numericCell"><input class="priorityInput" type="number" step="0.1" value="${escapeHtml(target.priority ?? "")}" title="${isOsurcScore(target) ? "OSURC score · higher is better. Enter a rank to override." : "Edit priority rank · lower is better."}"></td>
       <td class="numericCell" title="${haCellTitle(target, m)}">${fmt(m.haHours, 2)}</td>
       <td class="numericCell">${fmt(Number(target.visitHours), 2)}</td>
-      <td class="numericCell warningCell ${deltaTWarningClass(target, m, deltaT)}" title="${deltaTTitle(target, m, deltaT)}">${fmt(deltaT, 2)}</td>
+      <td class="numericCell warningCell ${deltaTWarningClass(m, deltaT)}" title="${deltaTTitle(target, m, deltaT)}">${fmt(deltaT, 2)}</td>
       <td class="numericCell warningCell ${altWarningClass(m)}" title="${altWarningTitle(m)}">${fmt(m.alt)}</td>
       <td class="numericCell warningCell ${airmassWarningClass(m)}" title="${airmassWarningTitle(m)}">${fmt(m.airmass, 2)}</td>
       <td class="numericCell warningCell ${moonWarningClass(target)}" title="${moonCellTitle(m)}">${fmt(m.moonSep, 0)}</td>
@@ -1127,34 +1177,73 @@ function airmassWarningTitle(m) {
   return `Airmass ${fmt(m.airmass, 2)}`;
 }
 
-function effectiveHaLimit(target) {
+function hourAngleWindows(target) {
   const explicit = Number(target.haLimitHours);
-  return Number.isFinite(explicit) && explicit > 0 ? explicit : 3;
+  if (Number.isFinite(explicit) && explicit > 0) return [[-explicit, explicit]];
+  // Older saved runs already have the visibility URL, so no state migration is needed.
+  const link = target.visibilityLink || "";
+  const cached = hourAngleWindowCache.get(target);
+  if (cached?.link === link) return cached.windows;
+  const params = new URLSearchParams(link.split("?")[1]?.split("#")[0]);
+  const count = Number(params.get("numHALim"));
+  const windows = [];
+  if (count === 1 || count === 2) {
+    for (let index = 1; index <= count; index += 1) {
+      const start = params.get(`haStart${index}`);
+      const end = params.get(`haEnd${index}`);
+      if (!start?.trim() || !end?.trim()) break;
+      const lo = Number(start);
+      const hi = Number(end);
+      if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo < -12 || hi > 12 || lo >= hi) break;
+      windows.push([lo, hi]);
+    }
+    if (windows.length !== count) windows.length = 0;
+  }
+  windows.sort((a, b) => a[0] - b[0]);
+  if (windows.length === 2 && windows[0][1] >= windows[1][0]) {
+    windows[0][1] = Math.max(windows[0][1], windows[1][1]);
+    windows.pop();
+  }
+  hourAngleWindowCache.set(target, { link, windows });
+  return windows;
+}
+
+function hourAngleEnd(windows, ha) {
+  if (!windows.length) return 3;
+  return windows.find(([start, end]) => ha >= start && ha <= end)?.[1] ?? NaN;
+}
+
+function hourAngleWindowLabel(windows) {
+  return windows.map(([start, end]) => `${fmt(start, 2)} to ${fmt(end, 2)} hr`).join(" or ");
 }
 
 function targetDeltaTHours(target, m = metricsCache.get(target.id) || {}) {
-  const visit = Number(target.visitHours) || 0;
-  const limit = effectiveHaLimit(target);
   if (!Number.isFinite(m.haHours)) return NaN;
-  return limit - m.haHours - visit;
+  const end = hourAngleEnd(hourAngleWindows(target), m.haHours);
+  return end - m.haHours - (Number(target.visitHours) || 0);
 }
 
-function deltaTWarningClass(target, m, deltaT) {
-  const limit = effectiveHaLimit(target);
-  if (!Number.isFinite(deltaT)) return "";
-  if (m.haHours > limit || deltaT < 0) return "bad";
+function deltaTWarningClass(m, deltaT) {
+  if (!Number.isFinite(m.haHours)) return "";
+  if (!Number.isFinite(deltaT) || deltaT < 0) return "bad";
   if (deltaT < 0.5) return "warn";
   if (deltaT < 1) return "soft";
   return "";
 }
 
 function deltaTTitle(target, m, deltaT) {
-  const limit = effectiveHaLimit(target);
-  return `ΔT = HA limit ${fmt(limit, 2)} - HA ${fmt(m.haHours, 2)} - visit ${fmt(Number(target.visitHours) || 0, 2)} = ${fmt(deltaT, 2)} hr`;
+  if (!Number.isFinite(m.haHours)) return "Hour angle unavailable";
+  const windows = hourAngleWindows(target);
+  const end = hourAngleEnd(windows, m.haHours);
+  if (!Number.isFinite(end)) return `Outside allowed HA windows (${hourAngleWindowLabel(windows)})`;
+  const cutoff = windows.length ? "HA window end" : "default HA cutoff";
+  return `ΔT = ${cutoff} ${fmt(end, 2)} - HA ${fmt(m.haHours, 2)} - visit ${fmt(Number(target.visitHours) || 0, 2)} = ${fmt(deltaT, 2)} hr`;
 }
 
 function haCellTitle(target, m) {
-  return `HA ${fmt(m.haHours, 2)} hr; ΔT uses HA limit ${fmt(effectiveHaLimit(target), 2)} hr`;
+  const windows = hourAngleWindows(target);
+  const limit = windows.length ? `allowed windows: ${hourAngleWindowLabel(windows)}` : "ΔT uses the default +3 hr cutoff";
+  return `HA ${fmt(m.haHours, 2)} hr; ${limit}`;
 }
 
 function moonWarningClass(target) {
@@ -1256,7 +1345,7 @@ function populateManualInstrumentOptions() {
   const names = [...new Set([...known, ...instruments()].map(normalizeInstrument).filter(Boolean))]
     .sort((a, b) => instrumentRank(a) - instrumentRank(b) || a.localeCompare(b));
   els.manualInstrument.innerHTML = names.map((name) =>
-    `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`
+    `<option value="${escapeHtml(name)}">${escapeHtml(name === "SHARK-V" ? "SHARK-VIS" : name)}</option>`
   ).join("");
 }
 
@@ -1348,7 +1437,7 @@ function renderSelected() {
     ["Instrument", target.displayInstrument || target.instrument],
     ["Program", target.programName || ""],
     ["Partner", partnerForTarget(target)],
-    ["Priority source", target.prioritySource || "OSURC"],
+    ["Priority source", isOsurcScore(target) ? "OSURC score (higher is better)" : target.prioritySource || ""],
     ["RA, Dec", coordLine(target)],
     ["Alt / Airmass", `${fmt(m.alt)} deg / ${fmt(m.airmass, 2)}`],
     ["HA", `${fmt(m.haHours, 2)} hr`],
@@ -1419,9 +1508,9 @@ function targetWarnings(target, includeReadme = false) {
   } else if (m.alt < 30 || m.airmass > 2) {
     warnings.push({ code: "airmass", label: "X>2", detail: `Airmass ${fmt(m.airmass, 2)} above 2.0`, level: m.airmass > 3 ? "bad" : "warn" });
   }
-  const haLimit = Number(target.haLimitHours);
-  if (Number.isFinite(haLimit) && haLimit > 0 && Math.abs(m.haHours) > haLimit) {
-    warnings.push({ code: "ha", label: "HA", detail: `Outside HA limit (${fmt(haLimit, 1)} hr)`, level: "warn" });
+  const windows = hourAngleWindows(target);
+  if (Number.isFinite(m.haHours) && !Number.isFinite(hourAngleEnd(windows, m.haHours))) {
+    warnings.push({ code: "ha", label: "HA", detail: `Outside allowed HA windows (${hourAngleWindowLabel(windows)})`, level: "warn" });
   }
   const moon = moonRisk(target);
   if (moon.level) {
@@ -1495,10 +1584,13 @@ function renderSequence() {
   drawSequenceTimeline();
   els.sequenceList.innerHTML = "";
   let targetNumber = 0;
+  const targetCount = state.sequence.filter((entry) => !isOverheadEntry(entry)).length;
   for (const [idx, entry] of state.sequence.entries()) {
     const t = sequenceEntryTarget(entry);
     if (t) targetNumber += 1;
+    const order = targetNumber;
     const isOverhead = isOverheadEntry(entry);
+    const programName = String(t?.programName || "").trim();
     const m = t ? (metricsCache.get(t.id) || {}) : {};
     const visitLabel = isOverhead
       ? `${fmt(sequenceEntryDurationHours(entry), 2)} hr`
@@ -1515,17 +1607,41 @@ function renderSequence() {
         <button data-act="down">Down</button>
         <button data-act="remove">Remove</button>
       </div>` : `
-      <div class="seqName"><strong>${targetNumber}. ${escapeHtml(t.targetName)}</strong><span>${visitLabel}</span></div>
+      <div class="seqName">
+        <div class="seqTarget">
+          <input class="seqOrder" type="number" min="1" max="${targetCount}" step="1" value="${order}"
+            aria-label="Queue position for ${escapeHtml(t.targetName)}" title="Edit position and press Enter to move">
+          <strong>${escapeHtml(t.targetName)}</strong>
+          ${programName ? `<span class="seqProgram">· ${escapeHtml(programName)}</span>` : ""}
+        </div>
+        <span class="seqVisit">${visitLabel}</span>
+      </div>
       <div class="seqActions">
         <button data-act="up">Up</button>
         <button data-act="down">Down</button>
         <button data-act="done">Done</button>
         <button data-act="remove">Remove</button>
       </div>`;
-    li.addEventListener("dragstart", () => {
+    const orderInput = li.querySelector(".seqOrder");
+    li.addEventListener("dragstart", (event) => {
+      if (orderInput && document.activeElement === orderInput) {
+        event.preventDefault();
+        return;
+      }
       draggedSequenceIndex = idx;
       li.classList.add("dragging");
     });
+    if (orderInput) {
+      orderInput.addEventListener("blur", () => {
+        if (!moveSequenceTarget(t.id, orderInput.valueAsNumber)) orderInput.value = String(order);
+      });
+      orderInput.addEventListener("keydown", (event) => {
+        if (event.key === "Escape") orderInput.value = String(order);
+        else if (event.key !== "Enter") return;
+        event.preventDefault();
+        orderInput.blur();
+      });
+    }
     li.addEventListener("dragend", () => {
       draggedSequenceIndex = -1;
       li.classList.remove("dragging");
@@ -1559,52 +1675,25 @@ function renderSequence() {
 function drawSequenceTimeline(base = selectedUtc()) {
   const canvas = els.sequenceTimeline;
   if (!canvas) return;
-  const { ctx, w, h } = setupCanvas(canvas);
+  const { ctx, w, h } = setupCanvas(canvas, { minWidth: 1, minHeight: 1 });
   fillCanvas(ctx, w, h);
-  const pad = { l: 8, r: 8, t: 22, b: 30 };
+  const pad = { l: 0, r: 18, t: 22, b: 25 };
   const start = lbtNightWindowStart(base);
-  const end = new Date(start.getTime() + ALT_PLOT_HOURS * 3600 * 1000);
+  const schedule = sequenceSchedule();
+  const layout = layoutSequenceRows(ctx, w, h, pad, start, schedule);
+  pad.l = layout.labelColumn;
   const plotW = w - pad.l - pad.r;
   const plotH = h - pad.t - pad.b;
   drawMiniTwilightBands(ctx, pad, w, h, start);
   ctx.strokeStyle = PLOT_COLORS.line;
   ctx.strokeRect(pad.l, pad.t, plotW, plotH);
-  const xForTime = (date) => pad.l + clamp((date - start) / (end - start), 0, 1) * plotW;
-  const xNow = xForTime(base);
-  drawPlotTimeMarker(ctx, xNow, pad.t, pad.t + plotH);
-  const schedule = sequenceSchedule();
+  drawPlotTimeMarker(ctx, sequenceTimeX(base, start, pad.l, plotW), pad.t, pad.t + plotH);
+  drawSequenceRows(ctx, w, h, pad, start, schedule, layout);
+  drawAltitudeTimeAxis(ctx, pad, w, h, start, false);
   const targetCount = schedule.filter((item) => item.target).length;
-  if (!schedule.length) {
-    ctx.fillStyle = PLOT_COLORS.muted;
-    ctx.font = "12px system-ui";
-    ctx.fillText("Queue empty", pad.l + 8, pad.t + 26);
-  }
-  schedule.forEach((item, idx) => {
-    const x0 = xForTime(item.start);
-    const x1 = xForTime(item.end);
-    const y0 = pad.t + 12 + (idx % 4) * 22;
-    const color = item.target ? priorityColor(item.target) : PLOT_COLORS.muted;
-    ctx.fillStyle = color;
-    ctx.globalAlpha = item.target ? 0.35 : 0.25;
-    ctx.fillRect(x0, y0, Math.max(3, x1 - x0), 14);
-    ctx.globalAlpha = 1;
-    ctx.fillStyle = PLOT_COLORS.text;
-    ctx.font = "11px system-ui";
-    const label = item.target ? `${item.targetIndex + 1}. ${item.target.targetName}` : `OH ${fmt(item.durationHours, 2)} hr`;
-    const labelX = clamp(x0 + 4, pad.l + 3, w - pad.r - ctx.measureText(label).width - 3);
-    ctx.fillText(label, labelX, y0 + 11);
-  });
-  ctx.fillStyle = PLOT_COLORS.muted;
-  ctx.font = "11px system-ui";
-  for (let step = 0; step <= ALT_PLOT_HOURS; step += 2) {
-    const tick = new Date(start.getTime() + step * 3600 * 1000);
-    const x = pad.l + step / ALT_PLOT_HOURS * plotW;
-    const label = localPartsFromUtc(tick, state.meta.timezone).time.slice(0, 5);
-    ctx.fillText(label, clamp(x - 12, pad.l + 2, w - pad.r - ctx.measureText(label).width - 2), h - 8);
-  }
   ctx.fillStyle = PLOT_COLORS.text;
-  ctx.font = "12px system-ui";
-  ctx.fillText(`${targetCount} targets / ${fmt(sequenceTotalHours(), 2)} hr`, pad.l + 4, 15);
+  ctx.font = "600 12px system-ui";
+  ctx.fillText(`${targetCount} targets / ${fmt(sequenceTotalHours(), 2)} hr`, 8, 15);
 }
 
 function drawMiniTwilightBands(ctx, pad, w, h, start) {
@@ -1654,6 +1743,20 @@ function moveSequenceEntry(from, to) {
   const [entry] = state.sequence.splice(from, 1);
   state.sequence.splice(to, 0, entry);
   renderAndSave();
+}
+
+function moveSequenceTarget(id, position) {
+  const targets = state.sequence.filter((entry) => !isOverheadEntry(entry));
+  const from = targets.findIndex((entry) => sequenceEntryTargetId(entry) === id);
+  const to = position - 1;
+  if (from < 0 || !Number.isInteger(to) || to < 0 || to >= targets.length || from === to) return false;
+  const [entry] = targets.splice(from, 1);
+  targets.splice(to, 0, entry);
+  // Position numbers count targets only. Leave overheads in their schedule slots.
+  let index = 0;
+  state.sequence = state.sequence.map((item) => isOverheadEntry(item) ? item : targets[index++]);
+  renderAndSave();
+  return true;
 }
 
 function sequenceAction(idx, action) {
@@ -1819,24 +1922,34 @@ function renderPlots(rows = visibleTargets(), context = currentObservingContext(
 }
 
 function drawAltitudePlot(rows, context, metrics, start) {
-  const canvas = els.altCanvas;
-  const { ctx, w, h } = setupCanvas(canvas);
-  fillCanvas(ctx, w, h);
   const mode = state.meta.altitudeMode === "sequence" ? "sequence" : "targets";
   els.altTargetsModeBtn.classList.toggle("active", mode === "targets");
   els.altSequenceModeBtn.classList.toggle("active", mode === "sequence");
+  els.altitudeLegend.classList.toggle("hidden", mode === "sequence");
   const queued = sequenceTargets();
+  const selected = getTarget(selectedId);
+  const queueLabel = mode === "sequence"
+    ? `${queued.length} queued / ${fmt(sequenceTotalHours(), 2)} hr`
+    : selected ? `queued ${queued.length}` : "";
+  const schedule = mode === "sequence" ? sequenceSchedule() : [];
+  const activeTarget = activeSequenceEntry(schedule, context.date)?.target;
+  const trackTarget = activeTarget?.raDeg == null || activeTarget.decDeg == null ? null : activeTarget;
+  setAltitudePlotLabels(trackTarget, queueLabel);
+  const { ctx, w, h } = setupCanvas(els.altCanvas);
+  fillCanvas(ctx, w, h);
   if (mode === "sequence") {
-    drawLargeSequenceTimeline(ctx, w, h, context.date, start);
-    setPlotTargetLabel(`${queued.length} queued / ${fmt(sequenceTotalHours(), 2)} hr`);
+    drawLargeSequenceTimeline(ctx, w, h, context.date, start, schedule, trackTarget);
     return;
   }
+  sequencePlotRows.delete(els.altCanvas);
+  if (els.altCanvas.title) els.altCanvas.removeAttribute("title");
   const pad = { l: 50, r: 18, t: 24, b: 40 };
   const base = context.date;
+  const xNow = pad.l + ((base - start) / (ALT_PLOT_HOURS * 3600 * 1000)) * (w - pad.l - pad.r);
+  const markerLabels = [];
   drawTwilightBands(ctx, pad, w, h, start);
   drawGrid(ctx, pad, w, h);
   const targets = uniqueTargets([...queued, ...rows.slice(0, 14)]);
-  const selected = getTarget(selectedId);
   if (selected && !targets.some((t) => t.id === selected.id)) targets.unshift(selected);
   targets.forEach((target) => {
     if (target.raDeg == null || target.decDeg == null) return;
@@ -1852,61 +1965,57 @@ function drawAltitudePlot(rows, context, metrics, start) {
     drawAltTrack(ctx, target, start, pad, w, h, stroke, isSelected ? 4 : isQueued ? 3 : 1.6, isQueued && !isSelected ? [10, 7] : []);
     const nowAlt = metrics.get(target.id)?.alt;
     if (Number.isFinite(nowAlt) && nowAlt > 0 && (isSelected || isQueued)) {
-      const x = pad.l + ((base - start) / (ALT_PLOT_HOURS * 3600 * 1000)) * (w - pad.l - pad.r);
       const y = pad.t + (1 - clamp(nowAlt, 0, 90) / 90) * (h - pad.t - pad.b);
       ctx.fillStyle = stroke;
       ctx.beginPath();
-      ctx.arc(x, y, isSelected ? 6 : 5, 0, Math.PI * 2);
+      ctx.arc(xNow, y, isSelected ? 6 : 5, 0, Math.PI * 2);
       ctx.fill();
-      ctx.fillStyle = PLOT_COLORS.text;
-      ctx.font = "13px system-ui";
-      const labelWidth = ctx.measureText(target.targetName).width;
-      const lx = x + labelWidth + 14 > w - pad.r ? x - labelWidth - 10 : x + 8;
-      ctx.fillText(target.targetName, lx, y - 8);
+      markerLabels.push({ text: target.targetName, y, color: PLOT_COLORS.text, priority: isSelected ? 0 : 2 });
     }
   });
-  drawMoonAltitude(ctx, start, context, pad, w, h);
-  ctx.setLineDash([]);
-  const xNow = pad.l + ((base - start) / (ALT_PLOT_HOURS * 3600 * 1000)) * (w - pad.l - pad.r);
+  const moonLabel = drawMoonAltitude(ctx, start, context, pad, w, h);
+  if (moonLabel) markerLabels.push(moonLabel);
   drawPlotTimeMarker(ctx, xNow, pad.t, h - pad.b);
-  drawPriorityLegend(ctx, pad.l + 8, pad.t + 16);
-  ctx.fillStyle = PLOT_COLORS.muted;
-  ctx.font = "13px system-ui";
-  for (let step = 0; step <= ALT_PLOT_HOURS; step += 1) {
-    const tickDate = new Date(start.getTime() + step * 3600 * 1000);
-    const parts = localPartsFromUtc(tickDate, state.meta.timezone);
-    const label = parts.time.slice(0, 2);
-    const x = pad.l + step / ALT_PLOT_HOURS * (w - pad.l - pad.r);
-    ctx.fillText(label, x - 8, h - 12);
-    if (Math.abs(step - ALT_PLOT_HOURS / 2) < 0.01) {
-      ctx.fillStyle = PLOT_COLORS.muted;
-      ctx.fillText("LBT midnight", x - 38, pad.t + 18);
-      ctx.fillStyle = PLOT_COLORS.muted;
-    }
+  drawAltitudeMarkerLabels(ctx, markerLabels, xNow, pad, w, h);
+  drawAltitudeTimeAxis(ctx, pad, w, h, start);
+}
+
+function setAltitudePlotLabels(trackTarget, queueLabel) {
+  const targetLabel = trackTarget ? trackTarget.targetName || "Active target" : "";
+  const color = trackTarget ? priorityColor(trackTarget) : "";
+  const label = els.plotTargetLabel;
+  if (label.textContent !== targetLabel) label.textContent = targetLabel;
+  if (label.style.getPropertyValue("--track-color") !== color) label.style.setProperty("--track-color", color);
+  if (queueLabel !== els.plotQueueLabel.textContent) els.plotQueueLabel.textContent = queueLabel;
+}
+
+function drawAltitudeMarkerLabels(ctx, labels, markerX, pad, w, h) {
+  if (markerX < pad.l || markerX > w - pad.r) return;
+  const gap = 10;
+  const maxWidth = Math.max(markerX - pad.l, w - pad.r - markerX) - gap;
+  const placed = [];
+  ctx.font = "12px system-ui";
+  // Keep the selected target and Moon readable when several markers share an altitude.
+  for (const label of labels.sort((a, b) => a.priority - b.priority)) {
+    const width = Math.min(ctx.measureText(label.text).width, maxWidth);
+    const y = clamp(label.y - 7, pad.t + 13, h - pad.b - 3);
+    const x = [markerX + gap, markerX - gap - width].find(left =>
+      left >= pad.l && left + width <= w - pad.r &&
+      !placed.some(box => Math.abs(y - box.y) < 16 && left < box.right + 4 && left + width > box.left - 4)
+    );
+    if (x === undefined) continue;
+    ctx.fillStyle = label.color;
+    ctx.fillText(label.text, x, y, width);
+    placed.push({ left: x, right: x + width, y });
   }
-  ctx.fillStyle = PLOT_COLORS.muted;
-  ctx.fillText("selected: pale halo; queued: blue halo/dash", pad.l + 8, pad.t + 34);
-  ctx.fillStyle = PLOT_COLORS.muted;
-  ctx.font = "13px system-ui";
-  const xLabel = `Time (${timezoneLabel(state.meta.timezone)})`;
-  const xLabelWidth = ctx.measureText(xLabel).width;
-  ctx.fillText(xLabel, pad.l + (w - pad.l - pad.r - xLabelWidth) / 2, h - 2);
-  setPlotTargetLabel(selected ? `${selected.targetName}; queued ${queued.length}` : "");
 }
 
-function setPlotTargetLabel(label) {
-  if (label !== els.plotTargetLabel.textContent) els.plotTargetLabel.textContent = label;
-}
-
-function drawLargeSequenceTimeline(ctx, w, h, base, start) {
-  const pad = { l: 50, r: 18, t: 42, b: 44 };
+function drawLargeSequenceTimeline(ctx, w, h, base, start, schedule, trackTarget) {
+  const pad = { l: 0, r: 18, t: 34, b: 40 };
+  const layout = layoutSequenceRows(ctx, w, h, pad, start, schedule, 260);
+  pad.l = layout.labelColumn;
   const plotW = w - pad.l - pad.r;
   const plotH = h - pad.t - pad.b;
-  const end = new Date(start.getTime() + ALT_PLOT_HOURS * 3600 * 1000);
-  const plotStartMs = start.getTime();
-  const plotEndMs = end.getTime();
-  const schedule = sequenceSchedule();
-  const queued = schedule.map((item) => item.target).filter(Boolean);
   drawMiniTwilightBands(ctx, pad, w, h, start);
   ctx.strokeStyle = PLOT_COLORS.line;
   ctx.lineWidth = 1;
@@ -1927,67 +2036,157 @@ function drawLargeSequenceTimeline(ctx, w, h, base, start) {
     ctx.moveTo(x, pad.t);
     ctx.lineTo(x, pad.t + plotH);
     ctx.stroke();
-    const tick = new Date(plotStartMs + step * 3600 * 1000);
-    const label = localPartsFromUtc(tick, state.meta.timezone).time.slice(0, 5);
-    ctx.fillStyle = PLOT_COLORS.muted;
-    ctx.font = "13px system-ui";
-    ctx.fillText(label, clamp(x - 14, pad.l + 2, w - pad.r - ctx.measureText(label).width - 2), h - 14);
   }
-  const xForTime = (date) => pad.l + clamp((date - start) / (plotEndMs - plotStartMs), 0, 1) * plotW;
-  const xNow = xForTime(base);
-  drawPlotTimeMarker(ctx, xNow, pad.t, pad.t + plotH);
-  if (!schedule.length) {
-    ctx.fillStyle = PLOT_COLORS.muted;
-    ctx.font = "18px system-ui";
-    ctx.fillText("Queue empty", pad.l + 16, pad.t + 38);
-  }
-  const rowCount = Math.max(schedule.length, 4);
-  const rowH = clamp((plotH - 16) / rowCount, 22, 44);
-  const barH = Math.min(28, Math.max(14, rowH * 0.64));
-  schedule.forEach((item, idx) => {
-    if (item.end.getTime() < plotStartMs || item.start.getTime() > plotEndMs) return;
-    const clippedStart = new Date(clamp(item.start.getTime(), plotStartMs, plotEndMs));
-    const clippedEnd = new Date(clamp(item.end.getTime(), plotStartMs, plotEndMs));
-    const x0 = pad.l + ((clippedStart.getTime() - plotStartMs) / (plotEndMs - plotStartMs)) * plotW;
-    const x1 = pad.l + ((clippedEnd.getTime() - plotStartMs) / (plotEndMs - plotStartMs)) * plotW;
-    const y = pad.t + 10 + idx * rowH;
-    const color = item.target ? priorityColor(item.target) : PLOT_COLORS.muted;
-    ctx.fillStyle = color;
-    ctx.globalAlpha = item.target ? 0.35 : 0.25;
-    ctx.fillRect(x0, y, Math.max(4, x1 - x0), barH);
-    ctx.globalAlpha = 0.72;
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 1;
-    ctx.strokeRect(x0, y, Math.max(4, x1 - x0), barH);
-    ctx.globalAlpha = 1;
-    const label = item.target
-      ? `${item.targetIndex + 1}. ${item.target.targetName}  ${fmt(item.durationHours, 2)} hr`
-      : `Overhead  ${fmt(item.durationHours, 2)} hr`;
-    ctx.font = `${barH >= 22 ? 13 : 11}px system-ui`;
-    const labelWidth = ctx.measureText(label).width;
-    const labelX = clamp(x0 + 7, pad.l + 5, w - pad.r - labelWidth - 5);
-    ctx.fillStyle = PLOT_COLORS.text;
-    ctx.fillText(label, labelX, y + barH * 0.68);
-  });
-  drawActiveSequenceAltitude(ctx, schedule, base, start, pad, w, h);
+  drawPlotTimeMarker(ctx, sequenceTimeX(base, start, pad.l, plotW), pad.t, pad.t + plotH);
+  if (trackTarget) drawActiveSequenceAltitude(ctx, trackTarget, start, pad, w, h);
+  drawSequenceRows(ctx, w, h, pad, start, schedule, layout);
   const targetCount = schedule.filter((item) => item.target).length;
   ctx.fillStyle = PLOT_COLORS.text;
   ctx.font = "14px system-ui";
-  ctx.fillText(`${targetCount} targets / ${fmt(sequenceTotalHours(), 2)} hr`, pad.l, 22);
-  ctx.fillStyle = PLOT_COLORS.muted;
-  ctx.font = "13px system-ui";
-  const xLabel = `Time (${timezoneLabel(state.meta.timezone)})`;
-  ctx.fillText(xLabel, pad.l + (plotW - ctx.measureText(xLabel).width) / 2, h - 2);
+  ctx.fillText(`${targetCount} targets / ${fmt(sequenceTotalHours(), 2)} hr`, 8, 22);
+  drawAltitudeTimeAxis(ctx, pad, w, h, start);
 }
 
-function drawActiveSequenceAltitude(ctx, schedule, base, plotStart, pad, w, h) {
-  const active = activeSequenceEntry(schedule, base);
-  if (!active || active.target.raDeg == null || active.target.decDeg == null) return;
-  const track = altitudeTrack(active.target, plotStart);
+function sequenceTimeX(date, start, left, width) {
+  return left + clamp((date - start) / (ALT_PLOT_HOURS * 3600000), 0, 1) * width;
+}
+
+function layoutSequenceRows(ctx, w, h, pad, start, schedule, maxColumn = Infinity) {
+  const end = +start + ALT_PLOT_HOURS * 3600000;
+  const inWindow = schedule.filter((item) => item.end > start && item.start < end);
+  const rowH = Math.min(44, (h - pad.t - pad.b - 8) / Math.max(inWindow.length, 4));
+  const fontSize = rowH >= 18 ? 12 : clamp(Math.floor(rowH - 1), 10, 11);
+  const font = `${fontSize}px system-ui`;
+  const maxLabelWidth = Math.min(maxColumn, Math.round(w * 0.4)) - 16;
+  let usedWidth = 0;
+  let lastLabelBottom = pad.t - 1;
+  ctx.save();
+  ctx.font = "12px system-ui";
+  const minColumn = Math.ceil(ctx.measureText("00:00").width / 2) + 2;
+  ctx.font = font;
+  ctx.textBaseline = "middle";
+  const rows = inWindow.map((item, index) => {
+    const prefix = item.target ? `${item.targetIndex + 1}. ` : "";
+    const name = item.target?.targetName || "Overhead";
+    const title = `${prefix}${name} · ${fmt(item.durationHours, 2)} hr`;
+    const center = pad.t + 4 + (index + 0.5) * rowH;
+    if (rowH <= 0 || maxLabelWidth <= 0 || center <= lastLabelBottom + 1) return { item, title };
+    const label = shortSequenceLabel(ctx, prefix, name, maxLabelWidth);
+    const bounds = ctx.measureText(label);
+    const top = center - bounds.actualBoundingBoxAscent;
+    const bottom = center + bounds.actualBoundingBoxDescent;
+    if (!label || top < lastLabelBottom + 1 || bottom > h - pad.b) return { item, title };
+    lastLabelBottom = bottom;
+    usedWidth = Math.max(usedWidth, Math.min(maxLabelWidth, bounds.width));
+    return { item, title, label, bounds };
+  });
+  ctx.restore();
+  const labelColumn = Math.max(minColumn, Math.ceil(usedWidth) + 16);
+  return { rows, labelColumn, rowH, font };
+}
+
+function drawSequenceRows(ctx, w, h, pad, start, schedule, { rows, rowH, font }) {
+  const hitRows = [];
+  sequencePlotRows.set(ctx.canvas, hitRows);
+  if (!rows.length) {
+    ctx.fillStyle = PLOT_COLORS.muted;
+    ctx.font = "12px system-ui";
+    const message = schedule.length ? "Queue outside this night" : "Queue empty";
+    ctx.fillText(message, 8, pad.t + 19, w - 16);
+    return;
+  }
+
+  const plotW = w - pad.l - pad.r;
+  if (rowH <= 0 || plotW < 3) return;
+  ctx.save();
+  ctx.textBaseline = "middle";
+  ctx.font = font;
+  ctx.lineWidth = Math.min(1, rowH * 0.24);
+  const barH = Math.min(28, rowH * 0.67);
+  rows.forEach(({ item, title, label, bounds }, index) => {
+    const top = pad.t + 4 + index * rowH;
+    const center = top + rowH / 2;
+    const proposedX = sequenceTimeX(item.start, start, pad.l, plotW);
+    const x1 = sequenceTimeX(item.end, start, pad.l, plotW);
+    const x0 = Math.min(proposedX, pad.l + plotW - 3);
+    const barWidth = Math.max(3, x1 - x0);
+    const color = item.target ? priorityColor(item.target) : PLOT_COLORS.muted;
+    ctx.fillStyle = color;
+    ctx.strokeStyle = color;
+    ctx.globalAlpha = item.target ? 0.45 : 0.28;
+    ctx.fillRect(x0, center - barH / 2, barWidth, barH);
+    ctx.globalAlpha = 0.82;
+    ctx.strokeRect(x0, center - barH / 2, barWidth, barH);
+    ctx.globalAlpha = 1;
+
+    const row = {
+      target: item.target, title,
+      top: top / h, bottom: (top + rowH) / h, labelRight: pad.l / w,
+      barLeft: (x0 - 5) / w, barRight: (x0 + barWidth + 5) / w,
+    };
+    if (label) {
+      ctx.fillStyle = item.target ? PLOT_COLORS.text : PLOT_COLORS.muted;
+      ctx.fillText(label, 8, center, pad.l - 16);
+      row.labelTop = (center - bounds.actualBoundingBoxAscent) / h;
+      row.labelBottom = (center + bounds.actualBoundingBoxDescent) / h;
+    }
+    hitRows.push(row);
+  });
+  ctx.restore();
+}
+
+function shortSequenceLabel(ctx, prefix, name, width) {
+  const gaiaId = /^gaia(?:[\s_-]*e?dr[\s_-]*[123])?[\s_-]*\d+$/i;
+  const twoMassId = /^(?:2mass[\s_-]*j?[\s_-]*|2mj?)\d{4,8}[+-]\d{4,7}$/i;
+  if (name.length > 17 && (gaiaId.test(name) || twoMassId.test(name))) {
+    return `${prefix}${name.slice(0, 11)}...${name.slice(-3)}`;
+  }
+  const full = prefix + name;
+  if (ctx.measureText(full).width <= width) return full;
+  let label = prefix + "…";
+  const letters = Array.from(name);
+  let low = 1;
+  let high = letters.length - 1;
+  while (low <= high) {
+    const count = Math.floor((low + high) / 2);
+    const suffix = Math.ceil(count / 2);
+    const clipped = prefix + letters.slice(0, count - suffix).join("") + "…" + letters.slice(-suffix).join("");
+    if (ctx.measureText(clipped).width <= width) {
+      label = clipped;
+      low = count + 1;
+    } else {
+      high = count - 1;
+    }
+  }
+  return ctx.measureText(label).width <= width ? label : "";
+}
+
+function drawAltitudeTimeAxis(ctx, pad, w, h, start, showCaption = true) {
+  const zone = state.meta.timezone;
+  const pixelsPerHour = (w - pad.l - pad.r) / ALT_PLOT_HOURS;
+  ctx.save();
+  ctx.fillStyle = PLOT_COLORS.muted;
+  ctx.font = "12px system-ui";
+  ctx.textAlign = "center";
+  const hourStep = Math.max(1, Math.ceil((ctx.measureText("00:00").width + 8) / pixelsPerHour));
+  for (let hour = 0; hour <= ALT_PLOT_HOURS; hour += hourStep) {
+    const tick = new Date(start.getTime() + hour * 3600000);
+    ctx.fillText(timeOnlyLabel(tick, zone), pad.l + hour * pixelsPerHour, h - (showCaption ? 20 : 8));
+  }
+  if (showCaption) {
+    const midnight = new Date(start.getTime() + ALT_PLOT_HOURS / 2 * 3600000);
+    const xLabel = `Time (${timezoneLabel(zone)}) · LBT midnight ${timeOnlyLabel(midnight, zone)}`;
+    ctx.fillText(xLabel, w / 2, h - 4, w - 12);
+  }
+  ctx.restore();
+}
+
+function drawActiveSequenceAltitude(ctx, target, plotStart, pad, w, h) {
+  const track = altitudeTrack(target, plotStart);
   const denom = Math.max(track.length - 1, 1);
   const plotW = w - pad.l - pad.r;
   const plotH = h - pad.t - pad.b;
-  ctx.strokeStyle = priorityColor(active.target);
+  ctx.strokeStyle = priorityColor(target);
   ctx.lineWidth = 1.6;
   ctx.globalAlpha = 0.86;
   ctx.setLineDash([7, 6]);
@@ -2009,7 +2208,7 @@ function activeSequenceEntry(schedule, date) {
 function handleAltitudeCanvasClick(event) {
   const point = canvasPoint(event, els.altCanvas);
   const mode = state.meta.altitudeMode === "sequence" ? "sequence" : "targets";
-  const targetId = mode === "sequence" ? hitSequenceTimeline(point, els.altCanvas) : hitAltitudePlot(point, els.altCanvas);
+  const targetId = mode === "sequence" ? sequencePlotRowAt(event)?.target?.id : hitAltitudePlot(point, els.altCanvas);
   selectPlannerTarget(targetId);
 }
 
@@ -2018,7 +2217,9 @@ function handleAltAzCanvasClick(event) {
 }
 
 function handleSkyCanvasClick(event) {
-  selectPlannerTarget(hitSkyPlot(canvasPoint(event, els.skyCanvas), els.skyCanvas));
+  const { left, top, width, height } = els.skyCanvas.getBoundingClientRect();
+  const point = { x: event.clientX - left, y: event.clientY - top };
+  selectPlannerTarget(hitSkyPlot(point, width, height));
 }
 
 function selectPlannerTarget(id) {
@@ -2055,28 +2256,25 @@ function plotTargetsForClick(limit = 14) {
   return targets;
 }
 
-function hitSequenceTimeline(point, canvas) {
-  const { w, h } = canvasCssSize(canvas);
-  const pad = { l: 50, r: 18, t: 42, b: 44 };
-  const plotW = w - pad.l - pad.r;
-  const plotH = h - pad.t - pad.b;
-  const base = selectedUtc();
-  const start = lbtNightWindowStart(base);
-  const plotStartMs = start.getTime();
-  const plotEndMs = plotStartMs + ALT_PLOT_HOURS * 3600 * 1000;
-  const schedule = sequenceSchedule();
-  const rowCount = Math.max(schedule.length, 4);
-  const rowH = clamp((plotH - 16) / rowCount, 22, 44);
-  const barH = Math.min(28, Math.max(14, rowH * 0.64));
-  for (const item of schedule) {
-    if (!item.target) continue;
-    if (item.end.getTime() < plotStartMs || item.start.getTime() > plotEndMs) continue;
-    const x0 = pad.l + ((clamp(item.start.getTime(), plotStartMs, plotEndMs) - plotStartMs) / (plotEndMs - plotStartMs)) * plotW;
-    const x1 = pad.l + ((clamp(item.end.getTime(), plotStartMs, plotEndMs) - plotStartMs) / (plotEndMs - plotStartMs)) * plotW;
-    const y = pad.t + 10 + item.index * rowH;
-    if (point.x >= x0 - 6 && point.x <= x1 + 6 && point.y >= y - 5 && point.y <= y + barH + 5) return item.target.id;
+function sequencePlotRowAt(event) {
+  const canvas = event.currentTarget;
+  const rows = sequencePlotRows.get(canvas);
+  if (!rows?.length) return null;
+  const rect = canvas.getBoundingClientRect();
+  const x = (event.clientX - rect.left) / rect.width;
+  const y = (event.clientY - rect.top) / rect.height;
+  if (x <= rows[0].labelRight) {
+    const label = rows.find((row) => y >= row.labelTop && y < row.labelBottom);
+    if (label) return label;
   }
-  return "";
+  return rows.find((row) => y >= row.top && y < row.bottom &&
+    (x <= row.labelRight || (x >= row.barLeft && x <= row.barRight))) || null;
+}
+
+function updateSequencePlotTooltip(event) {
+  const canvas = event.currentTarget;
+  const title = sequencePlotRowAt(event)?.title || "";
+  if (canvas.title !== title) canvas.title = title;
 }
 
 function hitAltitudePlot(point, canvas) {
@@ -2128,22 +2326,14 @@ function hitAltAzPlot(point, canvas) {
   return best.dist <= 13 ? best.id : "";
 }
 
-function hitSkyPlot(point, canvas) {
-  const { w, h } = canvasCssSize(canvas);
-  const cx = w / 2;
-  const cy = h / 2 + 8;
-  const r = Math.min(w, h) * 0.42;
-  const targets = uniqueTargets([...sequenceTargets(), ...visibleTargets().slice(0, 80)]);
+function hitSkyPlot(point, width, height) {
   let best = { id: "", dist: Infinity };
-  targets.forEach((target) => {
-    const m = metricsCache.get(target.id) || {};
-    const isQueued = isTargetQueued(target.id);
-    if (!Number.isFinite(m.alt) || (!isQueued && m.alt <= 0)) return;
-    const rr = r * (1 - clamp(m.alt, 0, 90) / 90);
-    const theta = rad(m.az);
-    const p = { x: cx - rr * Math.sin(theta), y: cy - rr * Math.cos(theta) };
-    best = nearerHit(best, target.id, distance(point, p));
-  });
+  // In a tie, select the marker drawn on top.
+  for (let index = skyMarkers.length - 1; index >= 0; index -= 1) {
+    const marker = skyMarkers[index];
+    const center = { x: marker.x * width, y: marker.y * height };
+    best = nearerHit(best, marker.id, distance(point, center));
+  }
   return best.dist <= 14 ? best.id : "";
 }
 
@@ -2186,40 +2376,30 @@ function lbtMidnightForSelectedNight(instant) {
   return hour >= 12 ? new Date(midnight.getTime() + 24 * 3600 * 1000) : midnight;
 }
 
-function priorityColor(target) {
+function isOsurcScore(target) {
+  const source = target.source || "";
+  if (target.prioritySource === "osurc") return true;
+  if (!target.prioritySource && /^(?:json|csv):lbt_targets_/i.test(source)) return true;
+  return (!target.prioritySource || target.prioritySource === "browser-import") &&
+    (source === "browser-json" || /^browser-csv:lbt_targets_\d{4}_\d{2}_\d{2}_/i.test(source));
+}
+
+function priorityColor(target, palette = PLOT_COLORS) {
+  if (isOsurcScore(target) || target.priority == null || target.priority === "") return palette.muted;
   const p = Number(target.priority);
-  if (!Number.isFinite(p)) return PLOT_COLORS.muted;
-  if (p <= 1) return PLOT_COLORS.red;
-  if (p <= 2) return PLOT_COLORS.gold;
-  if (p <= 10) return PLOT_COLORS.green;
-  if (p <= 50) return PLOT_COLORS.teal;
-  return PLOT_COLORS.blue;
+  if (!Number.isFinite(p)) return palette.muted;
+  if (p <= 1) return palette.red;
+  if (p <= 2) return palette.gold;
+  if (p <= 10) return palette.green;
+  if (p <= 50) return palette.teal;
+  return palette.blue;
 }
 
-function drawPriorityLegend(ctx, x, y) {
-  const items = [
-    ["P1", PLOT_COLORS.red],
-    ["P2", PLOT_COLORS.gold],
-    ["P<=10", PLOT_COLORS.green],
-    ["P<=50", PLOT_COLORS.teal],
-    ["P>50", PLOT_COLORS.blue]
-  ];
-  ctx.font = "12px system-ui";
-  let dx = x;
-  items.forEach(([label, color]) => {
-    ctx.fillStyle = color;
-    ctx.fillRect(dx, y - 8, 16, 7);
-    ctx.fillStyle = PLOT_COLORS.muted;
-    ctx.fillText(label, dx + 21, y);
-    dx += label.length > 3 ? 76 : 54;
-  });
-}
-
-function setupCanvas(canvas) {
+function setupCanvas(canvas, { minWidth = 320, minHeight = 220 } = {}) {
   const rect = canvas.getBoundingClientRect();
   const dpr = window.devicePixelRatio || 1;
-  const width = Math.max(320, Math.round(rect.width));
-  const height = Math.max(220, Math.round(rect.height));
+  const width = Math.max(minWidth, Math.round(rect.width));
+  const height = Math.max(minHeight, Math.round(rect.height));
   const pixelWidth = Math.round(width * dpr);
   const pixelHeight = Math.round(height * dpr);
   if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
@@ -2300,13 +2480,12 @@ function drawTwilightBands(ctx, pad, w, h, start) {
   const plotW = w - pad.l - pad.r;
   const plotH = h - pad.t - pad.b;
   const colors = [
-    { max: -18, color: "rgba(2, 8, 18, 0.58)", label: "Astronomical night" },
-    { max: -12, color: "rgba(19, 43, 83, 0.34)", label: "Astronomical twilight" },
-    { max: -6, color: "rgba(38, 80, 120, 0.26)", label: "Nautical twilight" },
-    { max: 0, color: "rgba(182, 122, 51, 0.18)", label: "Civil twilight" },
-    { max: 90, color: "rgba(242, 184, 75, 0.08)", label: "Day" }
+    { max: -18, color: PLOT_COLORS["twilight-night"] },
+    { max: -12, color: PLOT_COLORS["twilight-astronomical"] },
+    { max: -6, color: PLOT_COLORS["twilight-nautical"] },
+    { max: 0, color: PLOT_COLORS["twilight-civil"] },
+    { max: 90, color: PLOT_COLORS["twilight-day"] }
   ];
-  let lastLabelX = -999;
   const night = getNightSamples(start);
   const samples = night.samples;
   for (let i = 0; i < samples; i++) {
@@ -2323,28 +2502,7 @@ function drawTwilightBands(ctx, pad, w, h, start) {
       ctx.lineTo(x, pad.t + plotH);
       ctx.stroke();
     }
-    if (i % 18 === 4 && x - lastLabelX > 120) {
-      ctx.fillStyle = PLOT_COLORS.muted;
-      ctx.font = "12px system-ui";
-      ctx.fillText(band.label.replace(" twilight", ""), x + 4, pad.t + plotH - 10);
-      lastLabelX = x;
-    }
   }
-  const legend = [
-    ["Civil", "rgba(182, 122, 51, 0.55)"],
-    ["Nautical", "rgba(38, 80, 120, 0.70)"],
-    ["Astronomical", "rgba(19, 43, 83, 0.85)"],
-    ["Night", "rgba(2, 8, 18, 0.95)"]
-  ];
-  let lx = w - pad.r - 390;
-  ctx.font = "12px system-ui";
-  legend.forEach(([label, color]) => {
-    ctx.fillStyle = color;
-    ctx.fillRect(lx, pad.t + 8, 18, 8);
-    ctx.fillStyle = PLOT_COLORS.muted;
-    ctx.fillText(label, lx + 24, pad.t + 16);
-    lx += label === "Astronomical" ? 116 : 88;
-  });
 }
 
 function drawAltTrack(ctx, target, start, pad, w, h, color, width, dash) {
@@ -2390,10 +2548,9 @@ function drawMoonAltitude(ctx, start, { date: base, moon, moonAltAz: pos }, pad,
     const x = pad.l + ((base - start) / (ALT_PLOT_HOURS * 3600 * 1000)) * (w - pad.l - pad.r);
     const y = pad.t + (1 - clamp(pos.alt, 0, 90) / 90) * (h - pad.t - pad.b);
     drawMoonGlyph(ctx, x, y, moon.phase, 8);
-    ctx.fillStyle = PLOT_COLORS.gold;
-    ctx.font = "12px system-ui";
-    ctx.fillText(`Moon ${fmt(moon.phase * 100, 0)}%`, x + 11, y + 4);
+    return { text: `Moon ${fmt(moon.phase * 100, 0)}%`, y, color: PLOT_COLORS.gold, priority: 1 };
   }
+  return null;
 }
 
 function drawAltAzPlot(rows, context, metrics, start) {
@@ -2566,7 +2723,8 @@ function drawSkyPlot(rows, context, metrics) {
   fillCanvas(ctx, w, h);
   const cx = w / 2;
   const cy = h / 2 + 8;
-  const r = Math.min(w, h) * 0.42;
+  // Reserve room for the compass labels when the priority key wraps.
+  const r = Math.min(Math.min(w, h) * 0.42, h / 2 - 30);
   ctx.strokeStyle = PLOT_COLORS.line;
   ctx.lineWidth = 1;
   [0.33, 0.66, 1].forEach((f) => {
@@ -2586,18 +2744,19 @@ function drawSkyPlot(rows, context, metrics) {
   [["N", 0, -1], ["E", -1, 0], ["S", 0, 1], ["W", 1, 0]].forEach(([lab, dx, dy]) => {
     ctx.fillText(lab, cx + dx * (r + 10) - 4, cy + dy * (r + 14) + 4);
   });
-  const skyPoint = (target, options = {}) => {
-    const m = metrics.get(target.id) || {};
-    if (!Number.isFinite(m.alt) || (!options.includeBelow && m.alt <= 0)) return null;
-    const plottedAlt = options.includeBelow ? clamp(m.alt, 0, 90) : m.alt;
-    const rr = r * (1 - plottedAlt / 90);
-    const theta = rad(m.az);
-    return { x: cx - rr * Math.sin(theta), y: cy - rr * Math.cos(theta), target, below: m.alt <= 0 };
+  const skyPoint = (target, includeBelow = false) => {
+    const { alt, az } = metrics.get(target.id) || {};
+    if (!Number.isFinite(alt) || (!includeBelow && alt <= 0)) return null;
+    const rr = r * (1 - clamp(alt, 0, 90) / 90);
+    const theta = rad(az);
+    return { x: cx - rr * Math.sin(theta), y: cy - rr * Math.cos(theta), below: alt <= 0 };
   };
   const sequencePoints = sequenceSchedule().filter((item) => item.target).map((item) => {
-    const point = skyPoint(item.target, { includeBelow: true });
-    return point ? { ...point, sequenceIndex: item.targetIndex } : null;
+    const point = skyPoint(item.target, true);
+    return point ? { ...point, target: item.target, sequenceIndex: item.targetIndex } : null;
   }).filter(Boolean);
+  // Store positions from this frame as fractions so clicks follow a resized canvas.
+  const markers = [];
   if (sequencePoints.length > 1) {
     ctx.strokeStyle = "rgba(149,170,199,0.82)";
     ctx.lineWidth = 2.5;
@@ -2609,18 +2768,19 @@ function drawSkyPlot(rows, context, metrics) {
     ctx.stroke();
   }
   rows.slice(0, 80).forEach((target) => {
-    const m = metrics.get(target.id) || {};
-    if (!Number.isFinite(m.alt) || m.alt <= 0) return;
-    const rr = r * (1 - m.alt / 90);
-    const theta = rad(m.az);
-    const x = cx - rr * Math.sin(theta);
-    const y = cy - rr * Math.cos(theta);
+    const point = skyPoint(target);
+    if (!point) return;
+    const { x, y } = point;
+    markers.push({ id: target.id, x: x / w, y: y / h });
     const isSelected = target.id === selectedId;
     const isQueued = isTargetQueued(target.id);
-    ctx.fillStyle = priorityColor(target);
+    ctx.fillStyle = priorityColor(target, SKY_PRIORITY_COLORS);
+    ctx.strokeStyle = PLOT_COLORS["plot-bg"];
+    ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.arc(x, y, isSelected ? 7 : isQueued ? 5 : 3, 0, Math.PI * 2);
+    ctx.arc(x, y, isSelected ? 7 : isQueued ? 5 : 4.5, 0, Math.PI * 2);
     ctx.fill();
+    ctx.stroke();
     if (isSelected || isQueued) {
       ctx.strokeStyle = isSelected ? "rgba(209,170,115,0.33)" : "rgba(149,170,199,0.35)";
       ctx.lineWidth = 5;
@@ -2631,20 +2791,23 @@ function drawSkyPlot(rows, context, metrics) {
   });
   drawMoonSkyMarker(ctx, cx, cy, r, context);
   sequencePoints.forEach((p) => {
-    ctx.fillStyle = "#071014";
-    ctx.globalAlpha = p.below ? 0.48 : 1;
-    ctx.strokeStyle = p.below ? "rgba(179,169,159,0.90)" : priorityColor(p.target);
-    ctx.lineWidth = 2;
+    const color = priorityColor(p.target, SKY_PRIORITY_COLORS);
+    ctx.fillStyle = p.below ? PLOT_COLORS["plot-bg"] : color;
+    ctx.strokeStyle = p.below ? color : PLOT_COLORS["plot-bg"];
+    ctx.globalAlpha = p.below ? 0.65 : 1;
+    ctx.lineWidth = 1.5;
     ctx.beginPath();
     ctx.arc(p.x, p.y, 9, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
     ctx.globalAlpha = 1;
-    ctx.fillStyle = PLOT_COLORS.text;
-    ctx.font = "11px system-ui";
+    ctx.fillStyle = p.below ? PLOT_COLORS.text : PLOT_COLORS["plot-bg"];
+    ctx.font = "600 11px system-ui";
     const label = String(p.sequenceIndex + 1);
     ctx.fillText(label, p.x - ctx.measureText(label).width / 2, p.y + 4);
+    markers.push({ id: p.target.id, x: p.x / w, y: p.y / h });
   });
+  skyMarkers = markers;
 }
 
 function drawMoonSkyMarker(ctx, cx, cy, r, { moon, moonAltAz: pos }) {
@@ -3439,7 +3602,7 @@ function importJson(data) {
 
 function importCsv(text, filename) {
   const rows = parseCsv(text);
-  const inst = (filename.match(/_(MODS|LBC|LUCI|PEPSI|SHARK|P-POL)/i)?.[1] || state.meta.activeInstrument || "Unknown").toUpperCase();
+  const inst = (filename.match(/_(MODS|LBC|LUCI|PEPSI|SHARK(?:[ _-]?(?:VIS|NIR|V))?(?=[._-]|$)|P-POL)/i)?.[1] || state.meta.activeInstrument || "Unknown").toUpperCase();
   const targets = rows.map((row) => targetFromScraperRow(row, inst, `browser-csv:${filename}`));
   mergeImportedTargets(state.targets, targets);
 }
@@ -3504,7 +3667,8 @@ function targetFromScraperRow(row, instrument, source) {
     haLimitHours: null,
     notes: "",
     readmeId: "",
-    readmeLink: row.readme_link || "",
+    readmeLink: row.readme_link || row.readmeLink || "",
+    visibilityLink: row.visibility_link || row.visibilityLink || "",
     observedAt: ""
   };
 }
@@ -3580,8 +3744,9 @@ async function refreshCatalog() {
       showStateConflict(res.status);
       return;
     }
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    applyState(await res.json());
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    applyState(data);
     render();
   } catch (error) {
     setStateStamp(`Refresh failed: ${error.message}`);
@@ -3590,8 +3755,13 @@ async function refreshCatalog() {
   }
 }
 
+function osurcNightDate(date) {
+  return localPartsFromUtc(lbtNightWindowStart(date), "TUCSON").date;
+}
+
 async function runScraper() {
-  if (!confirm(`Run the Selenium scraper for ${state.meta.date}? This may open ChromeDriver and contact the OSURC queue page.`)) return;
+  const night = osurcNightDate(selectedUtc());
+  if (!confirm(`Update from OSURC for the LBT evening of ${night} MST?`)) return;
   els.scrapeBtn.disabled = true;
   els.rebuildBtn.disabled = true;
   els.scrapeLog.style.display = "block";
@@ -3600,7 +3770,7 @@ async function runScraper() {
     const res = await fetch("/api/run-scraper", {
       method: "POST",
       headers: { "Content-Type": "application/json", ...runHeaders() },
-      body: JSON.stringify({ date: state.meta.date, refresh: false })
+      body: JSON.stringify({ date: night, refresh: false })
     });
     const data = await res.json();
     els.scrapeLog.textContent = `${data.ok ? "Done" : "Failed"}
@@ -3608,7 +3778,7 @@ async function runScraper() {
 ${data.stdout || ""}
 ${data.stderr || data.error || ""}`;
     if (res.status === 412) showStateConflict(res.status);
-    if (typeof data.returncode === "number") await rebuildFromFiles();
+    if (res.ok && data.ok) await rebuildFromFiles();
   } catch (error) {
     els.scrapeLog.textContent = `Scraper request failed: ${error.message}`;
   } finally {
@@ -3744,7 +3914,9 @@ function normalizeInstrument(v) {
   if (s.includes("LBC")) return "LBC";
   if (s.includes("PEPSI")) return "PEPSI";
   if (s.includes("MODS")) return "MODS";
-  if (s.includes("SHARK")) return "SHARK-V";
+  const shark = s.match(/(?:^|[^A-Z0-9])SHARK[ _-]?(VIS|NIR|V)(?![A-Z0-9])/);
+  if (shark) return shark[1] === "NIR" ? "SHARK-NIR" : "SHARK-V";
+  if (s.trim() === "SHARK") return "SHARK-V";
   if (s.includes("P-POL")) return "P-POL";
   return String(v || "Unknown");
 }

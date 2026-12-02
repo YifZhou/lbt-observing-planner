@@ -12,11 +12,18 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.chrome.options import Options
 from urllib.parse import urlparse, parse_qs
-import time
+from datetime import date, datetime, timezone
+from pathlib import Path
+from shutil import copy2
+from tempfile import TemporaryDirectory
 import re
 from collections import defaultdict
 import sys
 import json
+
+SHARK_VIS = "SHARK-VIS"
+INSTRUMENTS = ("MODS", "LBC", "PEPSI", "LUCI", SHARK_VIS)
+
 
 class LBTTargetsExtractor:
     def __init__(self, headless=True):
@@ -37,110 +44,36 @@ class LBTTargetsExtractor:
             sys.exit(1)
     
     def extract_targets(self, year=2025, month=5, day=30, instruments=None):
-        """
-        Extract targets for a specific date and instruments
-        
-        Parameters:
-        year (int): Year (2020-2030)
-        month (int): Month (1-12) 
-        day (int): Day (1-31)
-        instruments (list): Instrument names to filter
-        
-        Returns:
-        dict: Targets grouped by instrument
-        """
-        
-        if instruments is None:
-            instruments = ['MODS', 'LBC', 'PEPSI', 'LUCI']
-        
+        """Return supported targets from the result table for the requested MST date."""
+        instruments = INSTRUMENTS if instruments is None else instruments
+        night = date(year, month, day)
         url = "https://cgi.astronomy.osu.edu/alt-cgi-bin/Queue/obsqueue.pl"
-        
-        try:
-            print(f"Navigating to {url}")
-            self.driver.get(url)
-            
-            # Wait for page to load
-            self.wait.until(EC.presence_of_element_located((By.NAME, "year")))
-            
-            # Set the date
-            print(f"Setting date to {year}-{month:02d}-{day:02d}")
-            
-            year_select = Select(self.driver.find_element(By.NAME, "year"))
-            year_select.select_by_value(str(year))
-            
-            month_select = Select(self.driver.find_element(By.NAME, "month"))
-            month_select.select_by_value(str(month))
-            
-            day_select = Select(self.driver.find_element(By.NAME, "day"))
-            day_select.select_by_value(str(day))
+        print(f"Navigating to {url}")
+        self.driver.get(url)
+        self.wait.until(EC.presence_of_element_located((By.NAME, "year")))
+        print(f"Setting date to {night} MST")
+        for name, value in (("year", year), ("month", month), ("day", day)):
+            Select(self.driver.find_element(By.NAME, name)).select_by_value(str(value))
+        Select(self.driver.find_element(By.NAME, "instrument")).select_by_value("All Instruments")
+        self.driver.find_element(By.CSS_SELECTOR, "input[value='Submit Request']").click()
 
-            instrument_select = Select(self.driver.find_element(By.NAME, "instrument"))
-            instrument_select.select_by_value('All Instruments')
-            
-            # Submit the form
-            submit_button = self.driver.find_element(By.CSS_SELECTOR, "input[value='Submit Request']")
-            submit_button.click()
-            
-            # Wait for results to load
-            self.wait.until(EC.presence_of_element_located((By.TAG_NAME, "table")))
-            time.sleep(2)  # Additional wait for complete loading
-            
-            # Extract targets from all instruments
-            all_targets = self._extract_all_targets()
-            
-            # Filter by requested instruments
-            filtered_targets = {}
-            for inst in instruments:
-                if inst in all_targets:
-                    filtered_targets[inst] = all_targets[inst]
-            
-            return filtered_targets
-            
-        except Exception as e:
-            print(f"Error extracting targets: {e}")
-            return {}
-    
-    def _extract_all_targets(self):
-        """Extract all targets from the current page"""
-        
-        targets_by_instrument = defaultdict(list)
-        
-        try:
-            # Find all tables
-            tables = self.driver.find_elements(By.TAG_NAME, "table")
-            
-            if len(tables) < 2:
-                print("Warning: Expected targets table not found")
-                return {}
-            
-            # The targets table is typically the last one
-            target_table = tables[-1]
-            
-            # Get all rows except the header
-            rows = target_table.find_elements(By.TAG_NAME, "tr")[1:]
-            
-            print(f"Found {len(rows)} potential target rows")
-            
-            for i, row in enumerate(rows):
-                try:
-                    # Parse the row element directly
-                    target_info = self._parse_target_row(row)
-                    
-                    if target_info:
-                        instrument = target_info['instrument']
-                        targets_by_instrument[instrument].append(target_info)
-                        print(f"Parsed target: {target_info['target_name']} ({instrument}) - Priority: {target_info['priority']}")
-                        
-                except Exception as e:
-                    print(f"Error parsing row {i}: {e}")
-                    continue
-            
-            return dict(targets_by_instrument)
-            
-        except Exception as e:
-            print(f"Error extracting target table: {e}")
-            return {}
-    
+        # The page also contains an allocation table. A matching caption
+        # confirms that the submitted request returned results for this night.
+        table_selector = f"//table[caption[contains(., 'Available LBT Targets on {night}')]]"
+        table = self.wait.until(EC.presence_of_element_located((By.XPATH, table_selector)))
+        targets = self._extract_all_targets(table)
+        return {instrument: targets[instrument] for instrument in instruments if instrument in targets}
+
+    def _extract_all_targets(self, table):
+        targets = defaultdict(list)
+        rows = table.find_elements(By.XPATH, "./tbody/tr | ./tr")[1:]
+        print(f"Found {len(rows)} potential target rows")
+        for row in rows:
+            target = self._parse_target_row(row)
+            if target:
+                targets[target["instrument"]].append(target)
+        return dict(targets)
+
     def _parse_target_row(self, row_element):
         """
         Parse a single target row element to extract information
@@ -207,14 +140,15 @@ class LBTTargetsExtractor:
             
             # Look for instrument in subsequent lines
             found_instrument = None
-            instruments = ['MODS', 'LBC', 'PEPSI', 'LUCI']
-            
             for line in lines[1:]:
-                line_upper = line.upper()
-                for inst in instruments:
-                    if inst in line_upper:
-                        found_instrument = inst
-                        break
+                line_upper = line.strip().upper()
+                if line_upper in (SHARK_VIS, "SHARKVIS", "SHARK-V"):
+                    found_instrument = SHARK_VIS
+                else:
+                    found_instrument = next(
+                        (inst for inst in INSTRUMENTS if inst != SHARK_VIS and inst in line_upper),
+                        None,
+                    )
                 if found_instrument:
                     break
             
@@ -270,8 +204,7 @@ class LBTTargetsExtractor:
             }
             
         except Exception as e:
-            print(f"Error parsing target row: {e}")
-            return None
+            raise RuntimeError("Unable to parse an OSURC target row") from e
     
     def get_available_instruments(self):
         """Get list of available instruments from the page"""
@@ -324,12 +257,12 @@ def download_readme_files(targets_dict, date_str, download_dir=None):
     failed_downloads = []
     
     # Collect all unique readme links
-    readme_links = set()
+    readme_links = {}
     for instrument, targets in targets_dict.items():
         for target in targets:
             readme_link = target.get('readme_link')
             if readme_link and readme_link != 'Not available':
-                readme_links.add((readme_link, target['program_name'], target['target_name'], instrument))
+                readme_links.setdefault(readme_link, (target['program_name'], target['target_name'], instrument))
     
     print(f"Found {len(readme_links)} unique readme files to download")
     
@@ -338,7 +271,7 @@ def download_readme_files(targets_dict, date_str, download_dir=None):
         return downloaded_files, failed_downloads
     
     # Download each readme file
-    for readme_url, program_name, target_name, instrument in readme_links:
+    for readme_url, (program_name, target_name, instrument) in readme_links.items():
         try:
             print(f"Downloading readme for {program_name}/{target_name} ({instrument})...")
             
@@ -444,7 +377,7 @@ def print_targets(targets_dict, date_str):
     """Print targets organized by instrument"""
     
     print(f"\n=== LBT Targets for {date_str} ===")
-    print("Filtered for instruments: MODS, LBC, PEPSI, LUCI")
+    print(f"Filtered for instruments: {', '.join(INSTRUMENTS)}")
     print("=" * 50)
     
     total_targets = sum(len(targets) for targets in targets_dict.values())
@@ -453,7 +386,7 @@ def print_targets(targets_dict, date_str):
         print("No targets found for the specified date and instruments.")
         return
     
-    for instrument in ['MODS', 'LBC', 'PEPSI', 'LUCI']:
+    for instrument in INSTRUMENTS:
         if instrument in targets_dict:
             targets = targets_dict[instrument]
             print(f"\n{instrument} ({len(targets)} targets):")
@@ -478,7 +411,9 @@ def save_to_json(targets_dict, date_str, filename=None):
     
     output_data = {
         'date': date_str,
-        'instruments_requested': ['MODS', 'LBC', 'PEPSI', 'LUCI'],
+        'complete_snapshot': True,
+        'fetched_at_utc': datetime.now(timezone.utc).isoformat(),
+        'instruments_requested': INSTRUMENTS,
         'targets_by_instrument': targets_dict,
         'total_targets': sum(len(targets) for targets in targets_dict.values())
     }
@@ -488,30 +423,28 @@ def save_to_json(targets_dict, date_str, filename=None):
     
     print(f"Results saved to: {filename}")
 
-def save_to_text(targets_dict, date_str, filename=None):
+def save_to_text(targets_dict, date_str, directory):
     """Save targets to separate CSV files for each instrument"""
     
     import csv
     
     saved_files = []
     
-    for instrument in ['MODS', 'LBC', 'PEPSI', 'LUCI']:
+    for instrument in INSTRUMENTS:
         if instrument in targets_dict:
             targets = targets_dict[instrument]
             
-            if filename:
-                # Use provided filename as base
-                base_name = filename.replace('.txt', '').replace('.csv', '')
-                csv_filename = f"{base_name}_{instrument}.csv"
-            else:
-                csv_filename = f"lbt_targets_{date_str.replace('-', '_')}_{instrument}.csv"
-            
+            csv_filename = directory / f"lbt_targets_{date_str.replace('-', '_')}_{instrument}.csv"
+
             # Sort by priority
             targets.sort(key=lambda x: x['priority'], reverse=True)
             
             # Write CSV file
             with open(csv_filename, 'w', newline='', encoding='utf-8') as csvfile:
-                fieldnames = ['target_name', 'program_name', 'ra', 'dec', 'priority', 'duration', 'readme_link']
+                fieldnames = [
+                    'target_name', 'program_name', 'ra', 'dec', 'priority',
+                    'duration', 'readme_link', 'visibility_link',
+                ]
                 writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
                 
                 # Write header
@@ -519,20 +452,15 @@ def save_to_text(targets_dict, date_str, filename=None):
                 
                 # Write data
                 for target in targets:
-                    ra_hhmm = target.get('ra', 'Not available')
-                    dec_ddmm = target.get('dec', 'Not available')
-                    if (ra_hhmm != 'Not available') and (dec_ddmm != 'Not available'):
-                        # Convert RA/Dec to HH:MM and DD:MM format
-                        ra_hhmm = '.'.join(ra_hhmm.split(':')[:2])
-                        dec_ddmm = '.'.join(dec_ddmm.split(':')[:2])
                     writer.writerow({
                         'target_name': target.get('target_name', 'Unknown'),
                         'program_name': target.get('program_name', 'Unknown'),
-                        'ra': ra_hhmm,
-                        'dec': dec_ddmm,
+                        'ra': target.get('ra'),
+                        'dec': target.get('dec'),
                         'priority': target['priority'],
                         'duration': target.get('duration', 'Not available') if target.get('duration') else 'Not available',
-                        'readme_link': target.get('readme_link', 'Not available') if target.get('readme_link') else 'Not available'
+                        'readme_link': target.get('readme_link'),
+                        'visibility_link': target.get('visibility_link'),
                     })
             
             saved_files.append(csv_filename)
@@ -545,52 +473,79 @@ def save_to_text(targets_dict, date_str, filename=None):
     else:
         print("No targets found to save.")
 
-def main():
-    """Main function"""
-    
-    # Default date: May 30, 2025
-    year = 2025
-    month = 11
-    day = 14
-    
-    # Parse command line arguments if provided
-    if len(sys.argv) > 1:
-        try:
-            date_parts = sys.argv[1].split('-')
-            if len(date_parts) == 3:
-                year, month, day = map(int, date_parts)
-        except ValueError:
-            print("Error: Date format should be YYYY-MM-DD")
-            print("Usage: python lbt_extractor.py [YYYY-MM-DD]")
-            sys.exit(1)
-    
-    date_str = f"{year}-{month:02d}-{day:02d}"
-    
-    # Create extractor
-    extractor = LBTTargetsExtractor(headless=True)
-    
+def save_snapshot(targets, night, directory):
+    """Stage all downloads before replacing the published files."""
+    stamp = night.replace("-", "_")
+    catalog_name = f"lbt_targets_{stamp}.json"
+    readme_name = f"readme_files_{stamp}"
+    with TemporaryDirectory(prefix=".osurc-", dir=directory) as stage_dir:
+        stage = Path(stage_dir)
+        save_to_text(targets, night, stage)
+        save_to_json(targets, night, stage / catalog_name)
+        staged_readmes = stage / readme_name
+        staged_readmes.mkdir()
+        download_readme_files(targets, night, staged_readmes)
+
+        readme_directory = directory / readme_name
+        readme_directory.mkdir(exist_ok=True)
+        exports = [(path, readme_directory / path.name) for path in staged_readmes.iterdir() if path.is_file()]
+        exports.extend((path, directory / path.name) for path in stage.glob("*.csv"))
+        # The catalog is the authoritative snapshot. Publish it last.
+        exports.append((stage / catalog_name, directory / catalog_name))
+        publish_exports(exports, stage)
+    print(f"Published OSURC snapshot to {directory / catalog_name}")
+
+
+def publish_exports(exports, stage):
+    """Roll back files already replaced if a later replacement fails."""
+    previous = {
+        destination: copy2(destination, stage / f"previous-{index}")
+        for index, (_, destination) in enumerate(exports)
+        if destination.exists()
+    }
+    replaced = []
     try:
-        # Extract targets
-        print("Starting LBT targets extraction...")
-        targets = extractor.extract_targets(year, month, day)
-        
-        # Print results
-        print_targets(targets, date_str)
-        
-        # Save results to CSV files
-        save_to_text(targets, date_str)
-        save_to_json(targets, date_str)
-        
-        # Download readme files
-        print("\nStarting readme files download...")
-        downloaded_files, failed_downloads = download_readme_files(targets, date_str)
-        
-    except Exception as e:
-        print(f"Error during extraction: {e}")
-    
-    finally:
-        # Clean up
-        extractor.close()
+        for source, destination in exports:
+            source.replace(destination)
+            replaced.append(destination)
+    except (OSError, KeyboardInterrupt) as exc:
+        failed = []
+        for destination in reversed(replaced):
+            backup = previous.get(destination)
+            try:
+                if backup is not None:
+                    Path(backup).replace(destination)
+                else:
+                    destination.unlink()
+            except OSError as error:
+                failed.append(f"{destination.name}: {error}")
+        if failed:
+            recovery = stage.with_name(f"{stage.name}-recovery")
+            stage.rename(recovery)
+            raise RuntimeError(
+                f"Some files could not be restored. Backups are in {recovery}. " + "; ".join(failed)
+            ) from exc
+        raise
+
+
+def main():
+    """Extract and publish a queue snapshot for the selected MST evening."""
+    try:
+        night = date.fromisoformat(sys.argv[1]) if len(sys.argv) > 1 else date(2025, 11, 14)
+        extractor = LBTTargetsExtractor(headless=True)
+        try:
+            targets = extractor.extract_targets(night.year, night.month, night.day)
+        finally:
+            extractor.close()
+        if not any(targets.values()):
+            raise RuntimeError("OSURC returned no supported targets. The previous import was kept.")
+        print_targets(targets, night.isoformat())
+        save_snapshot(targets, night.isoformat(), Path.cwd())
+    except Exception as exc:
+        print(f"OSURC refresh failed: {exc or type(exc).__name__}", file=sys.stderr)
+        return 1
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -20,6 +20,17 @@
   --plot-bg: #111012;
   --plot-frame: #685c56;
   --plot-cursor: #cfbda9;
+  --sky-red: #f16860;
+  --sky-gold: #f4c760;
+  --sky-green: #8cbd5c;
+  --sky-teal: #56d5cb;
+  --sky-blue: #899bee;
+  --sky-muted: #827d81;
+  --twilight-night: rgba(2, 8, 18, 0.58);
+  --twilight-astronomical: rgba(19, 43, 83, 0.34);
+  --twilight-nautical: rgba(38, 80, 120, 0.26);
+  --twilight-civil: rgba(182, 122, 51, 0.18);
+  --twilight-day: rgba(242, 184, 75, 0.08);
   --shadow: 0 18px 50px rgba(0, 0, 0, 0.28);
   font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
@@ -199,8 +210,7 @@ h2 {
 
 .brand p,
 .panelHeader span,
-#targetCount,
-#plotTargetLabel {
+#targetCount {
   color: var(--muted);
   font-size: 12px;
 }
@@ -626,6 +636,98 @@ canvas {
   max-height: 330px;
 }
 
+.altitudeChart,
+.skyChart {
+  display: flex;
+  flex-direction: column;
+  height: 330px;
+}
+
+#plotTargetLabel {
+  padding: 4px 0;
+  color: var(--text);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+#plotTargetLabel::before {
+  content: "";
+  display: inline-block;
+  width: 16px;
+  margin-right: 6px;
+  border-top: 2px dashed var(--track-color);
+  vertical-align: middle;
+}
+
+#plotTargetLabel:empty {
+  display: none;
+}
+
+.altitudeChart canvas,
+.skyChart canvas {
+  flex: 1 1 0;
+  height: auto;
+  min-height: 0;
+}
+
+.altitudeLegend {
+  display: grid;
+  gap: 4px;
+  padding: 6px 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.altitudeLegend ul,
+.skyPriorityLegend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.skyPriorityLegend {
+  padding: 4px 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.altitudeLegend li,
+.skyPriorityLegend li {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.altitudeLegend li::before,
+.skyPriorityLegend li::before {
+  content: "";
+  width: 10px;
+  height: 7px;
+  border: 1px solid var(--line2);
+  background: linear-gradient(var(--swatch), var(--swatch)) var(--plot-bg);
+}
+
+.skyPriorityLegend li::before {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.altitudeLegend .legendSelected::before {
+  border-color: var(--plot-cursor);
+  background: none;
+}
+
+.altitudeLegend .legendQueued::before {
+  border-color: var(--blue);
+  border-style: dashed;
+  background: none;
+}
+
 .targetPanel {
   min-height: 0;
   display: grid;
@@ -898,8 +1000,9 @@ tbody tr.dropTarget {
 .sequence {
   display: grid;
   gap: 8px;
-  padding-left: 22px;
+  padding: 0;
   margin: 0;
+  list-style: none;
 }
 
 .sequence li {
@@ -924,10 +1027,36 @@ tbody tr.dropTarget {
 
 .sequence .seqName {
   display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px 8px;
   margin-bottom: 7px;
   font-size: 13px;
+}
+
+.sequence .seqTarget {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.sequence .seqOrder {
+  width: 3.5em;
+  min-height: 24px;
+  padding: 2px 3px;
+  margin-right: 4px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sequence .seqProgram {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.sequence .seqVisit {
+  margin-left: auto;
+  white-space: nowrap;
 }
 
 .sequence .seqActions {

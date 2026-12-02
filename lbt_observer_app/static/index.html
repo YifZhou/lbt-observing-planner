@@ -112,9 +112,31 @@
                 <button id="altTargetsModeBtn" type="button" class="active">Targets</button>
                 <button id="altSequenceModeBtn" type="button">Sequence</button>
               </div>
-              <span id="plotTargetLabel"></span>
+              <span id="plotQueueLabel"></span>
             </div>
-            <canvas id="altCanvas" width="1280" height="420"></canvas>
+            <div class="altitudeChart">
+              <p id="plotTargetLabel" aria-live="polite"></p>
+              <div id="altitudeLegend" class="altitudeLegend">
+                <ul aria-label="Target tracks">
+                  <li style="--swatch: var(--red)">P1</li>
+                  <li style="--swatch: var(--gold)">P2</li>
+                  <li style="--swatch: var(--green)">P≤10</li>
+                  <li style="--swatch: var(--teal)">P≤50</li>
+                  <li style="--swatch: var(--blue)">P&gt;50</li>
+                  <li style="--swatch: var(--muted)">OSURC score</li>
+                  <li class="legendSelected">Selected</li>
+                  <li class="legendQueued">Queued</li>
+                </ul>
+                <ul aria-label="Twilight shading">
+                  <li style="--swatch: var(--twilight-day)">Daylight</li>
+                  <li style="--swatch: var(--twilight-civil)">Civil</li>
+                  <li style="--swatch: var(--twilight-nautical)">Nautical</li>
+                  <li style="--swatch: var(--twilight-astronomical)">Astronomical</li>
+                  <li style="--swatch: var(--twilight-night)">Night</li>
+                </ul>
+              </div>
+              <canvas id="altCanvas" width="1280" height="420"></canvas>
+            </div>
           </div>
           <div class="plotPanel altAzPanel">
             <div class="panelHeader">
@@ -128,7 +150,17 @@
               <h2>Sky</h2>
               <span>azimuth/elevation</span>
             </div>
-            <canvas id="skyCanvas" width="520" height="520"></canvas>
+            <div class="skyChart">
+              <ul class="skyPriorityLegend" aria-label="Sky map priority colors">
+                <li style="--swatch: var(--sky-red)">P1</li>
+                <li style="--swatch: var(--sky-gold)">P2</li>
+                <li style="--swatch: var(--sky-green)">P≤10</li>
+                <li style="--swatch: var(--sky-teal)">P≤50</li>
+                <li style="--swatch: var(--sky-blue)">P&gt;50</li>
+                <li style="--swatch: var(--sky-muted)" title="OSURC scores and targets without a priority rank">OSURC / none</li>
+              </ul>
+              <canvas id="skyCanvas" width="520" height="520"></canvas>
+            </div>
           </div>
         </section>
 
@@ -138,7 +170,7 @@
             <span id="targetCount"></span>
           </div>
           <div class="targetFilters">
-            <label>Search <input id="searchInput" type="search" autocomplete="off" spellcheck="false" placeholder="e.g. OSU ra&gt;10 dec&lt;45"></label>
+            <label>Search <input id="searchInput" type="search" autocomplete="off" spellcheck="false" placeholder="e.g. ND | UVa dec&lt;45" title="Use | between alternatives. Prefix a term with - to exclude it."></label>
             <label>Status
               <select id="statusFilter">
                 <option value="active">Active</option>
@@ -285,7 +317,7 @@
           <button id="addOverheadBtn" type="button">+30m overhead</button>
         </div>
         <canvas id="sequenceTimeline" width="360" height="160"></canvas>
-        <ol id="sequenceList" class="sequence"></ol>
+        <ol id="sequenceList" class="sequence" role="list"></ol>
       </section>
 
       <section id="targetDetailPanel" class="panel selectedPanel">

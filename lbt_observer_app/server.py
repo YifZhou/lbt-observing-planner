@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 from xml.etree import ElementTree as ET
@@ -41,6 +41,7 @@ RUNS_DIR = ROOT / "runs"
 OLD_DATA_DIR = APP_DIR / "data"
 RUN_NAME: str | None = None
 STATE_LOCK = RLock()
+CATALOG_LOCK = Lock()
 WORKBOOK = ROOT / "reference" / "Whittle_LBTO_Planner_Nov13_2025.xlsx"
 SCRAPER = APP_DIR / "lbt_selenium_extractor.py"
 
@@ -206,7 +207,10 @@ def normalize_instrument(value: Any) -> str:
         return "PEPSI"
     if "MODS" in text:
         return "MODS"
-    if "SHARK" in text:
+    shark = re.search(r"(?:^|[^A-Z0-9])SHARK[ _-]?(VIS|NIR|V)(?![A-Z0-9])", text)
+    if shark:
+        return "SHARK-NIR" if shark.group(1) == "NIR" else "SHARK-V"
+    if text.strip() == "SHARK":
         return "SHARK-V"
     if "P-POL" in text or "PPOL" in text:
         return "P-POL"
@@ -398,8 +402,19 @@ def parse_readme(path: Path) -> dict[str, Any]:
 
 
 def extract_readme_target_priorities(text: str) -> dict[str, float]:
-    priorities: dict[str, float] = {}
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    # Some PEPSI readmes list the star's rank alongside its hour-angle range.
+    # An explicit Priority column takes precedence when both formats occur.
+    priorities = {
+        source_id: float(rank)
+        for source_id, rank in re.findall(
+            r"^[ \t]*Gaia[ \t]+DR3[ \t]+(\d+)[ \t]+HA[ \t]*=[^\n(]+\(P(\d+)"
+            r"(?=[, \t)])[^\n)]*\)[ \t]*$",
+            text,
+            re.IGNORECASE | re.MULTILINE,
+        )
+    }
+    lines = text.splitlines()
     for idx, line in enumerate(lines):
         if not looks_like_priority_header(line):
             continue
@@ -442,10 +457,8 @@ def parse_delimited_priority_rows(header: str, rows: list[str], delimiter: str) 
         return {}
     out: dict[str, float] = {}
     for row in rows:
-        if not row.strip():
-            if out:
-                break
-            continue
+        # A blank line can separate observing setups for different targets.
+        # End the table when prose resumes.
         if set(row.strip()) <= {"-", "=", " "}:
             continue
         try:
@@ -453,6 +466,8 @@ def parse_delimited_priority_rows(header: str, rows: list[str], delimiter: str) 
         except csv.Error:
             continue
         if len(cols) <= max(target_idx, priority_idx):
+            if out:
+                break
             continue
         name = cols[target_idx].strip()
         priority = safe_float(cols[priority_idx])
@@ -470,6 +485,11 @@ def parse_fixed_width_priority_rows(header: str, rows: list[str]) -> dict[str, f
     pri_start = pri_match.start()
     later_headers = [m.start() for m in re.finditer(r"\S+", header) if m.start() > pri_start]
     pri_end = later_headers[0] if later_headers else pri_start + 12
+    columns = lower.split()
+    pepsi_table = columns[:4] == ["target", "name", "ra", "dec"] and columns[-4:] == [
+        "snr_b", "snr_r", "priority", "notes",
+    ]
+    priority_after_ra = columns.index("priority") - columns.index("ra") if pepsi_table else None
     out: dict[str, float] = {}
     for row in rows:
         stripped = row.strip()
@@ -481,15 +501,24 @@ def parse_fixed_width_priority_rows(header: str, rows: list[str]) -> dict[str, f
             continue
         if re.search(r"\b(calibrations|finding charts|special instructions|manifest|created)\b", stripped, re.I):
             break
-        name = first_table_token(stripped)
-        if not name:
-            continue
-        priority_text = row[pri_start:pri_end].strip()
-        priority = safe_float(priority_text)
-        if priority is None and (not priority_text or re.fullmatch(r"[-\s]+", priority_text)):
-            priority = fallback_priority_from_row(stripped, header)
-        if priority is not None:
-            out[normalize_target_key(name)] = priority
+        if priority_after_ra is not None:
+            # These PEPSI rows have variable-length names and uneven padding. RA
+            # marks the start of the columns that precede the free-text notes.
+            coordinates = re.search(r"\s+(?=\d{1,2}:\d{2}:\d{2}(?:\.\d+)?\s+[+-]\d{1,2}:)", stripped)
+            if coordinates is None:
+                continue
+            name = stripped[:coordinates.start()]
+            fields = stripped[coordinates.end():].split(maxsplit=priority_after_ra + 1)
+            priority = safe_float(fields[priority_after_ra]) if len(fields) > priority_after_ra else None
+        else:
+            name = first_table_token(stripped)
+            priority_text = row[pri_start:pri_end].strip()
+            priority = safe_float(priority_text)
+            if priority is None and (not priority_text or re.fullmatch(r"[-\s]+", priority_text)):
+                priority = fallback_priority_from_row(stripped, header)
+        key = normalize_target_key(name)
+        if key and priority is not None:
+            out[key] = priority
     return out
 
 
@@ -578,15 +607,24 @@ def source_rank(value: Any) -> tuple[int, str]:
 def read_targets_from_scraper_files() -> list[dict[str, Any]]:
     targets: list[dict[str, Any]] = []
     root = INPUT_DIR
+    complete_snapshots = set()
     for path in sorted(root.glob("lbt_targets_*.json")):
         try:
             data = json.loads(path.read_text())
         except json.JSONDecodeError:
             continue
+        if data.get("complete_snapshot") is True:
+            complete_snapshots.add(path.stem)
+        fetched_at = data.get("fetched_at_utc")
         for instrument, rows in (data.get("targets_by_instrument") or {}).items():
             for row in rows:
-                targets.append(scraper_row_to_target(row, instrument, f"json:{path.name}"))
+                target = scraper_row_to_target(row, instrument, f"json:{path.name}")
+                if fetched_at:
+                    target["snapshotFetchedAt"] = fetched_at
+                targets.append(target)
     for path in sorted(root.glob("lbt_targets_*_*.csv")):
+        if path.stem.rsplit("_", 1)[0] in complete_snapshots:
+            continue
         instrument = path.stem.split("_")[-1].upper()
         with path.open(newline="", encoding="utf-8", errors="replace") as fh:
             for row in csv.DictReader(fh):
@@ -718,13 +756,12 @@ def merge_targets(*groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def should_replace_target(current: dict[str, Any], candidate: dict[str, Any]) -> bool:
-    return target_source_rank(candidate.get("source", "")) >= target_source_rank(current.get("source", ""))
+    return target_source_rank(candidate) >= target_source_rank(current)
 
 
-def target_source_rank(value: Any) -> tuple[str, int, str]:
-    text = str(value or "")
-    if text == "manual":
-        return ("99999999", 0, text)
+def target_source_rank(target: dict[str, Any]) -> tuple[bool, str, str, int, str]:
+    text = str(target.get("source") or "")
+    fetched_at = str(target.get("snapshotFetchedAt") or "")
     m = re.search(r"(\d{4})_(\d{2})_(\d{2})", text)
     date_rank = "".join(m.groups()) if m else ""
     if text.startswith("json:"):
@@ -737,7 +774,7 @@ def target_source_rank(value: Any) -> tuple[str, int, str]:
         kind_rank = 0
     else:
         kind_rank = 1
-    return (date_rank, kind_rank, text)
+    return (text == "manual", fetched_at, date_rank, kind_rank, text)
 
 
 def merge_target_records(older: dict[str, Any], newer: dict[str, Any]) -> dict[str, Any]:
@@ -864,20 +901,22 @@ def carry_observer_state(new_state: dict[str, Any], old_state: dict[str, Any]) -
         t for t in old_targets
         if t.get("source") == "manual"
         or (target_identity(t) not in fresh_keys
-            and (str(t.get("source", "")).startswith("browser-") or t.get("id") in queued_ids))
+            and (str(t.get("source", "")).startswith("browser-")
+                 or t.get("id") in queued_ids
+                 or t.get("prioritySource") == "manual"
+                 or t.get("status") not in (None, "", "todo")
+                 or t.get("notes") or t.get("observedAt")))
     ]
     for target in new_state["targets"]:
         old = old_targets_by_key.get(target_identity(target))
         if not old:
             continue
-        for key in ["status", "notes", "observedAt", "manualOrder", "readmeId", "prioritySource"]:
+        for key in ["status", "notes", "observedAt", "manualOrder", "readmeId"]:
             if key in old and old.get(key) not in (None, ""):
                 target[key] = old[key]
-        if old.get("priority") not in (None, ""):
-            if str(target.get("prioritySource", "")).startswith("readme:") and old.get("prioritySource") != "manual":
-                pass
-            else:
-                target["priority"] = old["priority"]
+        if old.get("prioritySource") == "manual":
+            target["priority"] = old.get("priority")
+            target["prioritySource"] = "manual"
 
     new_state["targets"] = merge_targets(new_state["targets"], retained_targets)
     new_state["sequence"] = old_state.get("sequence") or []
@@ -998,6 +1037,15 @@ class Handler(SimpleHTTPRequestHandler):
     def send_state_conflict(self) -> None:
         self.send_json({"ok": False, "error": "Another planner tab updated the run."}, HTTPStatus.CONFLICT)
 
+    def try_catalog_lock(self) -> bool:
+        if CATALOG_LOCK.acquire(blocking=False):
+            return True
+        self.send_json(
+            {"ok": False, "error": "An OSURC update or catalog refresh is already running."},
+            HTTPStatus.SERVICE_UNAVAILABLE,
+        )
+        return False
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path == "/api/state":
@@ -1006,7 +1054,12 @@ class Handler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/rebuild":
             if not self.require_active_run():
                 return
-            state = refresh_state(self.headers.get("X-LBT-State-Revision"))
+            if not self.try_catalog_lock():
+                return
+            try:
+                state = refresh_state(self.headers.get("X-LBT-State-Revision"))
+            finally:
+                CATALOG_LOCK.release()
             if state is None:
                 self.send_state_conflict()
             else:
@@ -1040,30 +1093,39 @@ class Handler(SimpleHTTPRequestHandler):
             if not SCRAPER.exists():
                 self.send_json({"ok": False, "error": "lbt_selenium_extractor.py not found"}, HTTPStatus.NOT_FOUND)
                 return
-            try:
-                result = subprocess.run(
-                    [sys.executable, str(SCRAPER), date],
-                    cwd=INPUT_DIR,
-                    capture_output=True,
-                    text=True,
-                    timeout=600,
-                )
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            if not self.try_catalog_lock():
                 return
-            response = {
-                "ok": result.returncode == 0,
-                "returncode": result.returncode,
-                "stdout": result.stdout[-12000:],
-                "stderr": result.stderr[-12000:],
-            }
-            if payload.get("refresh") is not False:
-                state = refresh_state()
-                if state is not None:
-                    response["state"] = {**state, "runName": RUN_NAME}
-            self.send_json(response)
+            try:
+                result, status = self.run_scraper(payload, date)
+            finally:
+                CATALOG_LOCK.release()
+            self.send_json(result, status)
             return
         self.send_json({"ok": False, "error": "Unknown endpoint"}, HTTPStatus.NOT_FOUND)
+
+    def run_scraper(self, payload: dict[str, Any], date: str) -> tuple[dict[str, Any], HTTPStatus]:
+        try:
+            result = subprocess.run(
+                [sys.executable, str(SCRAPER), date],
+                cwd=INPUT_DIR,
+                capture_output=True,
+                text=True,
+                timeout=600,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR
+
+        response = {
+            "ok": result.returncode == 0,
+            "returncode": result.returncode,
+            "stdout": result.stdout[-12000:],
+            "stderr": result.stderr[-12000:],
+        }
+        if response["ok"] and payload.get("refresh") is not False:
+            state = refresh_state()
+            if state is not None:
+                response["state"] = {**state, "runName": RUN_NAME}
+        return response, HTTPStatus.OK
 
 
 def main() -> None:
