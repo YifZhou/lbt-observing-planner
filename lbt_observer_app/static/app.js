@@ -3577,6 +3577,16 @@ function importJson(data) {
     if (Array.isArray(data.sequence)) {
       state.sequence = normalizeSequence(data.sequence, idMap);
       state.meta.sequenceStartUtc = validSequenceStart(data.sequenceStartUtc) ? data.sequenceStartUtc : "";
+      const firstTarget = sequenceTargets()[0];
+      if (firstTarget && state.meta.sequenceStartUtc) {
+        const start = new Date(state.meta.sequenceStartUtc);
+        const parts = localPartsFromUtc(start, state.meta.timezone || "UTC");
+        setSelectedLocalParts(parts.date, parts.time);
+        state.meta.activeView = "planner";
+        state.meta.activeInstrument = firstTarget.instrument;
+        state.meta.altitudeMode = "sequence";
+        selectedId = firstTarget.id;
+      }
     } else {
       state.sequence = normalizeSequence([...state.sequence, ...queued]);
       if (validSequenceStart(data.sequenceStartUtc)) state.meta.sequenceStartUtc = data.sequenceStartUtc;

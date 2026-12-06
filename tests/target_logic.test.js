@@ -18,6 +18,35 @@ test("an OSURC night keeps its Tucson evening date across midnight", () => {
   assert.equal(evaluate('osurcNightDate(new Date("2026-11-27T23:55:00Z"))'), "2026-11-27");
 });
 
+test("importing a timed sequence opens its observing night and first instrument", () => {
+  const result = evaluate(`
+    state = {
+      meta: { date: "2026-12-04", selectedLocalTime: "2026-12-04T23:30",
+        timezone: "TUCSON", activeView: "readmes", activeInstrument: "PEPSI",
+        altitudeMode: "targets" },
+      targets: [{ id: "ngc925", targetName: "N925", instrument: "LBC", status: "todo" }]
+    };
+    mergeImportedTargets(state.targets, []);
+    importJson({
+      kind: "lbt-status-exchange",
+      sequenceStartUtc: "2026-12-06T02:20:00Z",
+      sequence: [{ type: "overhead", id: "first", minutes: 30 }, "ngc925"]
+    });
+    JSON.stringify({
+      meta: state.meta, selectedId, selectedUtc: selectedUtc().toISOString(),
+      entries: state.sequence.length, status: getTarget("ngc925").status
+    });
+  `);
+  assert.deepEqual(JSON.parse(result), {
+    meta: {
+      date: "2026-12-05", selectedLocalTime: "2026-12-05T19:20", timezone: "TUCSON",
+      activeView: "planner", activeInstrument: "LBC", altitudeMode: "sequence",
+      sequenceStartUtc: "2026-12-06T02:20:00Z"
+    },
+    selectedId: "ngc925", selectedUtc: "2026-12-06T02:20:00.000Z", entries: 2, status: "todo"
+  });
+});
+
 test("asymmetric, disjoint source windows determine HA warnings and ΔT", () => {
   const result = evaluate(`
     const target = targetFromScraperRow({
