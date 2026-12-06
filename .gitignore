@@ -44,6 +44,7 @@ download_summary.txt
 
 # Local reference material and private observing inputs
 /reference/
+*.docx
 Whittle_LBTO_Planner_*.xlsx
 *.xls
 *.xlsx
