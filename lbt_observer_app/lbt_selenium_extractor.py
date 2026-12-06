@@ -52,8 +52,9 @@ class LBTTargetsExtractor:
         self.driver.get(url)
         self.wait.until(EC.presence_of_element_located((By.NAME, "year")))
         print(f"Setting date to {night} MST")
-        for name, value in (("year", year), ("month", month), ("day", day)):
-            Select(self.driver.find_element(By.NAME, name)).select_by_value(str(value))
+        # OSURC space-pads day values to two characters, e.g. " 5".
+        for name, value in (("year", str(year)), ("month", str(month)), ("day", f"{day:2d}")):
+            Select(self.driver.find_element(By.NAME, name)).select_by_value(value)
         Select(self.driver.find_element(By.NAME, "instrument")).select_by_value("All Instruments")
         self.driver.find_element(By.CSS_SELECTOR, "input[value='Submit Request']").click()
 

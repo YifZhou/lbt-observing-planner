@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from lbt_observer_app import server
 
@@ -88,6 +88,25 @@ class ScraperTests(unittest.TestCase):
                 raise
             self.skipTest("Install the optional scraper dependencies to run scraper tests")
         self.scraper = lbt_selenium_extractor
+
+    def test_scrape_selects_exact_osurc_date_values(self):
+        for month, day, expected in ((12, 5, " 5"), (5, 26, "26")):
+            with self.subTest(month=month, day=day), \
+                    patch.object(self.scraper.webdriver, "Chrome"), \
+                    patch.object(self.scraper, "WebDriverWait"), \
+                    patch.object(self.scraper, "Select") as select_type:
+                extractor = self.scraper.LBTTargetsExtractor()
+                dropdowns = {name: Mock()
+                             for name in ("year", "month", "day", "instrument")}
+                extractor.driver.find_element.side_effect = lambda by, value: (
+                    dropdowns[value] if by == self.scraper.By.NAME else extractor.driver
+                )
+                select_type.side_effect = lambda element: element
+                extractor.extract_targets(2026, month, day)
+                for name, value in (("year", "2026"), ("month", str(month)), ("day", expected),
+                                    ("instrument", "All Instruments")):
+                    dropdowns[name].select_by_value.assert_called_once_with(value)
+                extractor.driver.click.assert_called_once()
 
     def test_failed_or_empty_scrape_does_not_publish(self):
         for failed in (False, True):
