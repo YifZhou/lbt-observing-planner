@@ -40,7 +40,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     "instrumentTabs", "searchInput", "statusFilter", "flagFilter", "targetLimit", "upOnly", "hideDone", "manualTargetBtn",
     "nightStats", "summaryCards", "altCanvas", "altitudeLegend", "altTargetsModeBtn", "altSequenceModeBtn", "altAzCanvas", "skyCanvas", "targetTable",
     "targetCount", "plotTargetLabel", "plotQueueLabel", "selectedTitle", "selectedMeta", "warningBadges", "diagnosticsGrid",
-    "queueBtn", "notesBox", "sequenceList", "clearSequenceBtn", "sequenceStartInput", "sequenceStartZone", "sequenceStartSelectedBtn", "addOverheadBtn",
+    "queueBtn", "notesBox", "sequenceList", "copySequenceBtn", "sequenceCopyStatus", "clearSequenceBtn",
+    "sequenceStartInput", "sequenceStartZone", "sequenceStartSelectedBtn", "addOverheadBtn",
     "readmeSelect", "readmeSummary", "readmeText", "stateStamp",
     "clearFiltersBtn", "exportStatusBtn", "fileInput", "importBtn",
     "scrapeBtn", "scrapeLog", "targetsViewBtn", "atmViewBtn", "readmesViewBtn", "plannerView",
@@ -223,6 +224,7 @@ function wireEvents() {
       setTargetStatus(selectedId, btn.dataset.status);
     });
   });
+  els.copySequenceBtn.addEventListener("click", copySequence);
   els.clearSequenceBtn.addEventListener("click", () => {
     state.sequence = [];
     state.meta.sequenceStartUtc = "";
@@ -434,6 +436,25 @@ function sequenceEntryTarget(entry) {
 
 function sequenceTargets() {
   return state.sequence.map(sequenceEntryTarget).filter(Boolean);
+}
+
+async function copySequence() {
+  const text = sequenceTargets()
+    .map((target) => String(target.targetName ?? "").replace(/[\r\n]+/g, " ").trim())
+    .filter(Boolean)
+    .join("\n");
+  if (!text) {
+    els.sequenceCopyStatus.textContent = "No target names";
+    return;
+  }
+
+  try {
+    await navigator.clipboard.writeText(text);
+    els.sequenceCopyStatus.textContent = "Queue copied";
+  } catch (error) {
+    console.warn("Could not copy queue", error);
+    els.sequenceCopyStatus.textContent = "Could not copy queue";
+  }
 }
 
 function isTargetQueued(id) {
@@ -1585,6 +1606,8 @@ function renderSequence() {
   els.sequenceList.innerHTML = "";
   let targetNumber = 0;
   const targetCount = state.sequence.filter((entry) => !isOverheadEntry(entry)).length;
+  els.copySequenceBtn.disabled = targetCount === 0;
+  els.sequenceCopyStatus.textContent = "";
   for (const [idx, entry] of state.sequence.entries()) {
     const t = sequenceEntryTarget(entry);
     if (t) targetNumber += 1;

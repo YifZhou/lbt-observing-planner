@@ -413,6 +413,14 @@ input[type="range"] {
   text-transform: none;
 }
 
+.panelHeader .shortcutHint span {
+  font: inherit;
+}
+
+#sequenceCopyStatus:not(:empty) + span {
+  display: none;
+}
+
 .plotModeTabs {
   display: flex;
   gap: 4px;

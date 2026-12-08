@@ -306,7 +306,8 @@
       <section id="sequencePanel" class="panel compact">
         <div class="panelHeader">
           <h2>Sequence</h2>
-          <span class="shortcutHint">Q queue/unqueue · D done</span>
+          <span class="shortcutHint"><span id="sequenceCopyStatus" role="status"></span><span>Q queue/unqueue · D done</span></span>
+          <button id="copySequenceBtn" type="button" class="iconBtn" title="Copy target names in sequence order" disabled>Copy queue</button>
           <button id="clearSequenceBtn" class="iconBtn">Clear</button>
         </div>
         <div class="sequenceStartControl">
