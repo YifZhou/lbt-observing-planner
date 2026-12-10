@@ -115,7 +115,7 @@
               <span id="plotQueueLabel"></span>
             </div>
             <div class="altitudeChart">
-              <p id="plotTargetLabel" aria-live="polite"></p>
+              <p id="plotTargetLabel" aria-live="polite" hidden></p>
               <div id="altitudeLegend" class="altitudeLegend">
                 <ul aria-label="Target tracks">
                   <li style="--swatch: var(--red)">P1</li>
@@ -311,11 +311,13 @@
           <button id="clearSequenceBtn" class="iconBtn">Clear</button>
         </div>
         <div class="sequenceStartControl">
-          <label>Start <span id="sequenceStartZone"></span>
+          <label><span>Start <span id="sequenceStartZone"></span></span>
             <input id="sequenceStartInput" type="datetime-local" step="60">
           </label>
-          <button id="sequenceStartSelectedBtn" type="button">Use selected</button>
-          <button id="addOverheadBtn" type="button">+30m overhead</button>
+          <div class="sequenceStartActions">
+            <button id="sequenceStartSelectedBtn" type="button">Use selected</button>
+            <button id="addOverheadBtn" type="button">+30m overhead</button>
+          </div>
         </div>
         <canvas id="sequenceTimeline" width="360" height="160"></canvas>
         <ol id="sequenceList" class="sequence" role="list"></ol>

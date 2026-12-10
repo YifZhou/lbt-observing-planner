@@ -48,6 +48,9 @@ body {
 }
 
 body {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
   overflow: hidden;
 }
 
@@ -116,6 +119,7 @@ label.check {
 }
 
 .topbar {
+  flex: none;
   height: 74px;
   display: flex;
   align-items: center;
@@ -299,9 +303,10 @@ input[type="range"] {
 }
 
 .shell {
-  height: calc(100vh - 74px);
+  flex: 1;
+  min-height: 0;
   display: grid;
-  grid-template-columns: 280px minmax(980px, 1fr);
+  grid-template-columns: 280px minmax(0, 1fr);
   gap: 12px;
   padding: 12px;
   overflow: hidden;
@@ -325,7 +330,7 @@ input[type="range"] {
   min-height: 0;
   overflow: hidden;
   display: grid;
-  grid-template-columns: minmax(680px, 1fr) 400px;
+  grid-template-columns: minmax(0, 1fr) 400px;
   grid-template-rows: auto minmax(0, 1fr);
   gap: 12px;
 }
@@ -620,9 +625,14 @@ input[type="range"] {
 
 .plotGrid {
   display: grid;
-  grid-template-columns: minmax(420px, 2fr) minmax(420px, 2fr) minmax(220px, 1fr);
+  grid-template-columns: minmax(0, 2fr) minmax(0, 2fr) minmax(0, 1fr);
   gap: 12px;
   align-items: stretch;
+}
+
+.plotPanel .panelHeader,
+#sequencePanel .panelHeader {
+  flex-wrap: wrap;
 }
 
 .plotPanel {
@@ -652,23 +662,23 @@ canvas {
 }
 
 #plotTargetLabel {
+  flex: none;
+  height: 36px;
   padding: 4px 0;
   color: var(--text);
   font-size: 12px;
+  line-height: 14px;
+  overflow: auto;
   overflow-wrap: anywhere;
 }
 
-#plotTargetLabel::before {
+#plotTargetLabel:not(:empty)::before {
   content: "";
   display: inline-block;
   width: 16px;
   margin-right: 6px;
   border-top: 2px dashed var(--track-color);
   vertical-align: middle;
-}
-
-#plotTargetLabel:empty {
-  display: none;
 }
 
 .altitudeChart canvas,
@@ -739,15 +749,35 @@ canvas {
 .targetPanel {
   min-height: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto auto minmax(0, 1fr);
   gap: 10px;
 }
 
 .targetFilters {
-  display: grid;
-  grid-template-columns: minmax(220px, 1.4fr) minmax(105px, 0.55fr) minmax(105px, 0.55fr) minmax(90px, 0.45fr) auto auto auto auto;
+  display: flex;
+  flex-wrap: wrap;
   gap: 10px;
   align-items: end;
+}
+
+.targetFilters > label:not(.check) {
+  flex: 1 1 105px;
+  min-width: 0;
+}
+
+.targetFilters > label:first-child {
+  flex: 2 1 220px;
+}
+
+.targetFilters input,
+.targetFilters select {
+  min-width: 0;
+}
+
+.targetFilters .check,
+.targetFilters button {
+  white-space: nowrap;
 }
 
 .tableWrap {
@@ -1069,6 +1099,7 @@ tbody tr.dropTarget {
 
 .sequence .seqActions {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
@@ -1079,17 +1110,47 @@ tbody tr.dropTarget {
 }
 
 .sequenceStartControl {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   align-items: end;
 }
 
-.sequenceStartControl label span {
+.sequenceStartControl label {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.sequenceStartControl input {
+  min-width: 0;
+  width: 100%;
+}
+
+#sequenceStartZone {
   color: var(--dim);
   font-weight: 500;
 }
 
+.sequenceStartActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+#sequencePanel .shortcutHint {
+  order: 1;
+  flex: 1 0 136px;
+}
+
+#sequencePanel .panelHeader {
+  gap: 4px 8px;
+}
+
+#sequencePanel .panelHeader button {
+  padding-inline: 9px;
+}
+
+#sequencePanel .panelHeader button,
 .sequenceStartControl button {
   white-space: nowrap;
 }
@@ -1382,8 +1443,21 @@ tbody tr.dropTarget {
   margin-top: 12px;
 }
 
+@media (max-width: 1600px) {
+  .topbar {
+    height: auto;
+    min-height: 74px;
+  }
+
+  .timebar {
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+}
+
 @media (max-width: 1180px) {
   body {
+    height: auto;
     overflow: auto;
   }
 
@@ -1395,14 +1469,18 @@ tbody tr.dropTarget {
   }
 
   .shell {
-    height: auto;
-    grid-template-columns: 1fr;
+    flex: none;
+    grid-template-columns: minmax(0, 1fr);
     overflow: visible;
   }
 
   .mainArea {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     overflow: visible;
+  }
+
+  .targetPanel .tableWrap {
+    max-height: 55vh;
   }
 
   .detail {
@@ -1414,7 +1492,7 @@ tbody tr.dropTarget {
   .plotGrid,
   .atmLayout,
   .metrics {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .atmPlotGrid {

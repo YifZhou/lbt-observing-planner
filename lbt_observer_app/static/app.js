@@ -1949,6 +1949,7 @@ function drawAltitudePlot(rows, context, metrics, start) {
   els.altTargetsModeBtn.classList.toggle("active", mode === "targets");
   els.altSequenceModeBtn.classList.toggle("active", mode === "sequence");
   els.altitudeLegend.classList.toggle("hidden", mode === "sequence");
+  els.plotTargetLabel.hidden = mode !== "sequence";
   const queued = sequenceTargets();
   const selected = getTarget(selectedId);
   const queueLabel = mode === "sequence"
@@ -2007,7 +2008,10 @@ function setAltitudePlotLabels(trackTarget, queueLabel) {
   const targetLabel = trackTarget ? trackTarget.targetName || "Active target" : "";
   const color = trackTarget ? priorityColor(trackTarget) : "";
   const label = els.plotTargetLabel;
-  if (label.textContent !== targetLabel) label.textContent = targetLabel;
+  if (label.textContent !== targetLabel) {
+    label.textContent = targetLabel;
+    label.title = targetLabel;
+  }
   if (label.style.getPropertyValue("--track-color") !== color) label.style.setProperty("--track-color", color);
   if (queueLabel !== els.plotQueueLabel.textContent) els.plotQueueLabel.textContent = queueLabel;
 }
