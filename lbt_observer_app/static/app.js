@@ -39,6 +39,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     "dateInput", "timeInput", "timeSlider", "sliderPreview", "timeMinusBtn", "timePlusBtn", "utTime", "lbtLocalTime", "observerLocalTime", "zoneInput", "nowBtn", "saveBtn", "rebuildBtn",
     "instrumentTabs", "searchInput", "statusFilter", "flagFilter", "targetLimit", "upOnly", "hideDone", "manualTargetBtn",
     "nightStats", "summaryCards", "altCanvas", "altitudeLegend", "altTargetsModeBtn", "altSequenceModeBtn", "altAzCanvas", "skyCanvas", "targetTable",
+    "plannerPlots", "expandAltitudeBtn", "expandSkyBtn",
     "targetCount", "plotTargetLabel", "plotQueueLabel", "selectedTitle", "selectedMeta", "warningBadges", "diagnosticsGrid",
     "queueBtn", "notesBox", "sequenceList", "copySequenceBtn", "sequenceCopyStatus", "clearSequenceBtn",
     "sequenceStartInput", "sequenceStartZone", "sequenceStartSelectedBtn", "addOverheadBtn",
@@ -72,6 +73,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   wireEvents();
   setInterval(updateLbtLocalReadout, 30000);
   render();
+  observePlannerPlotSizes();
 });
 
 async function loadState() {
@@ -178,6 +180,8 @@ function wireEvents() {
   els.readmesViewBtn.addEventListener("click", () => setView("readmes"));
   els.altTargetsModeBtn.addEventListener("click", () => setAltitudeMode("targets"));
   els.altSequenceModeBtn.addEventListener("click", () => setAltitudeMode("sequence"));
+  els.expandAltitudeBtn.addEventListener("click", () => toggleExpandedPlot("altitude"));
+  els.expandSkyBtn.addEventListener("click", () => toggleExpandedPlot("sky"));
   els.altCanvas.addEventListener("click", handleAltitudeCanvasClick);
   els.sequenceTimeline.addEventListener("click", (event) => selectPlannerTarget(sequencePlotRowAt(event)?.target?.id));
   for (const canvas of [els.altCanvas, els.sequenceTimeline]) {
@@ -1939,11 +1943,49 @@ function renderReadmeWorkspace() {
   els.readmeNotesBox.value = state.readmeNotes[readme.id] || "";
 }
 
+function toggleExpandedPlot(plot) {
+  const grid = els.plannerPlots;
+  if (grid.dataset.expanded === plot) delete grid.dataset.expanded;
+  else grid.dataset.expanded = plot;
+  for (const [name, button] of [["altitude", els.expandAltitudeBtn], ["sky", els.expandSkyBtn]]) {
+    const expanded = grid.dataset.expanded === name;
+    const panelName = name === "sky" ? "Sky" : "Altitude";
+    button.textContent = expanded ? "Restore" : "Expand";
+    button.setAttribute("aria-label", expanded ? "Restore all plots" : `Expand ${panelName} plot`);
+  }
+  if (grid.dataset.expanded && window.matchMedia("(max-width: 1180px)").matches) {
+    grid.scrollIntoView({ block: "start" });
+  }
+}
+
+function observePlannerPlotSizes() {
+  let frame = 0;
+  const requestRedraw = () => {
+    if (frame || state.meta.activeView !== "planner") return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      if (state.meta.activeView !== "planner") return;
+      if (els.sliderPreview.textContent) {
+        renderSliderPreview(Number(els.timeSlider.value));
+      } else {
+        renderPlots(renderedTableRows);
+        drawSequenceTimeline();
+      }
+    });
+  };
+  const observer = new ResizeObserver(requestRedraw);
+  for (const canvas of [els.altCanvas, els.altAzCanvas, els.skyCanvas, els.sequenceTimeline]) {
+    observer.observe(canvas);
+  }
+  window.addEventListener("resize", requestRedraw);
+}
+
 function renderPlots(rows = visibleTargets(), context = currentObservingContext(selectedUtc()), metrics = metricsCache) {
   const start = lbtNightWindowStart(context.date);
-  drawAltitudePlot(rows, context, metrics, start);
-  drawAltAzPlot(rows, context, metrics, start);
-  drawSkyPlot(rows, context, metrics);
+  const expanded = els.plannerPlots.dataset.expanded;
+  if (expanded !== "sky") drawAltitudePlot(rows, context, metrics, start);
+  if (!expanded) drawAltAzPlot(rows, context, metrics, start);
+  if (expanded !== "altitude") drawSkyPlot(rows, context, metrics);
 }
 
 function drawAltitudePlot(rows, context, metrics, start) {
@@ -1961,7 +2003,7 @@ function drawAltitudePlot(rows, context, metrics, start) {
   const activeTarget = activeSequenceEntry(schedule, context.date)?.target;
   const trackTarget = activeTarget?.raDeg == null || activeTarget.decDeg == null ? null : activeTarget;
   setAltitudePlotLabels(trackTarget, queueLabel);
-  const { ctx, w, h } = setupCanvas(els.altCanvas);
+  const { ctx, w, h } = setupCanvas(els.altCanvas, { minWidth: 1, minHeight: 1 });
   fillCanvas(ctx, w, h);
   if (mode === "sequence") {
     drawLargeSequenceTimeline(ctx, w, h, context.date, start, schedule, trackTarget);
@@ -2368,10 +2410,7 @@ function hitSkyPlot(point, width, height) {
 
 function canvasCssSize(canvas) {
   const rect = canvas.getBoundingClientRect();
-  return {
-    w: Math.max(320, Math.round(rect.width || canvas.clientWidth || canvas.width)),
-    h: Math.max(220, Math.round(rect.height || canvas.clientHeight || canvas.height))
-  };
+  return { w: Math.max(1, rect.width), h: Math.max(1, rect.height) };
 }
 
 function nearerHit(best, id, dist) {
@@ -2425,10 +2464,10 @@ function priorityColor(target, palette = PLOT_COLORS) {
 }
 
 function setupCanvas(canvas, { minWidth = 320, minHeight = 220 } = {}) {
-  const rect = canvas.getBoundingClientRect();
+  const { w, h } = canvasCssSize(canvas);
   const dpr = window.devicePixelRatio || 1;
-  const width = Math.max(minWidth, Math.round(rect.width));
-  const height = Math.max(minHeight, Math.round(rect.height));
+  const width = Math.max(minWidth, w);
+  const height = Math.max(minHeight, h);
   const pixelWidth = Math.round(width * dpr);
   const pixelHeight = Math.round(height * dpr);
   if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
@@ -2436,7 +2475,7 @@ function setupCanvas(canvas, { minWidth = 320, minHeight = 220 } = {}) {
     canvas.height = pixelHeight;
   }
   const ctx = canvas.getContext("2d");
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.setTransform(pixelWidth / width, 0, 0, pixelHeight / height, 0, 0);
   ctx.clearRect(0, 0, width, height);
   return { ctx, w: width, h: height };
 }
@@ -2584,7 +2623,7 @@ function drawMoonAltitude(ctx, start, { date: base, moon, moonAltAz: pos }, pad,
 
 function drawAltAzPlot(rows, context, metrics, start) {
   const canvas = els.altAzCanvas;
-  const { ctx, w, h } = setupCanvas(canvas);
+  const { ctx, w, h } = setupCanvas(canvas, { minWidth: 1, minHeight: 1 });
   fillCanvas(ctx, w, h);
   const pad = { l: 42, r: 14, t: 26, b: 34 };
   const plotW = w - pad.l - pad.r;
@@ -2748,12 +2787,12 @@ function uniqueTargets(targets) {
 
 function drawSkyPlot(rows, context, metrics) {
   const canvas = els.skyCanvas;
-  const { ctx, w, h } = setupCanvas(canvas);
+  const { ctx, w, h } = setupCanvas(canvas, { minWidth: 1, minHeight: 1 });
   fillCanvas(ctx, w, h);
   const cx = w / 2;
   const cy = h / 2 + 8;
   // Reserve room for the compass labels when the priority key wraps.
-  const r = Math.min(Math.min(w, h) * 0.42, h / 2 - 30);
+  const r = Math.max(1, Math.min(Math.min(w, h) * 0.42, h / 2 - 30));
   ctx.strokeStyle = PLOT_COLORS.line;
   ctx.lineWidth = 1;
   [0.33, 0.66, 1].forEach((f) => {

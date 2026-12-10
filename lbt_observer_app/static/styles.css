@@ -647,7 +647,6 @@ canvas {
   height: 330px;
 }
 
-.skyPanel canvas,
 .altAzPanel canvas {
   aspect-ratio: 1 / 1;
   height: min(330px, 100%);
@@ -681,11 +680,64 @@ canvas {
   vertical-align: middle;
 }
 
-.altitudeChart canvas,
-.skyChart canvas {
+.altitudeChart canvas {
   flex: 1 1 0;
   height: auto;
   min-height: 0;
+}
+
+.skyPlotArea {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  container-type: size;
+}
+
+#skyCanvas {
+  width: min(100%, 330px);
+  height: auto;
+  aspect-ratio: 1;
+  width: min(100cqw, 100cqh);
+  height: min(100cqw, 100cqh);
+}
+
+.plotExpandBtn {
+  min-height: 26px;
+  padding: 3px 9px;
+  font-size: 12px;
+}
+
+.plotGrid[data-expanded] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.plotGrid[data-expanded] .plotPanel {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.plotGrid[data-expanded="altitude"] .plotPanel:not(.altitudePanel),
+.plotGrid[data-expanded="sky"] .plotPanel:not(.skyPanel) {
+  display: none;
+}
+
+.plotGrid[data-expanded] :is(.altitudeChart, .skyChart) {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+}
+
+@media (min-width: 1181px) {
+  .mainArea:has(#plannerView:not(.hidden) .plotGrid[data-expanded]) {
+    grid-template-rows: minmax(0, 1fr) minmax(min(280px, 64%), 36%);
+  }
+
+  #plannerView:has(.plotGrid[data-expanded]) .targetPanel {
+    overflow: auto;
+    grid-template-rows: auto auto minmax(88px, 1fr);
+  }
 }
 
 .altitudeLegend {
@@ -1477,6 +1529,13 @@ tbody tr.dropTarget {
   .mainArea {
     grid-template-columns: minmax(0, 1fr);
     overflow: visible;
+  }
+
+  .plotGrid[data-expanded] {
+    /* Leave room below the plot for the filters and the first target rows. */
+    height: min(60vh, calc(100vh - 270px));
+    height: min(60dvh, calc(100dvh - 270px));
+    min-height: 170px;
   }
 
   .targetPanel .tableWrap {

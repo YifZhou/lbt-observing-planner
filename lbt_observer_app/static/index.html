@@ -104,7 +104,7 @@
     <section class="mainArea">
     <section class="workbench">
       <div id="plannerView" class="workspaceView">
-        <section class="plotGrid">
+        <section id="plannerPlots" class="plotGrid">
           <div class="plotPanel altitudePanel">
             <div class="panelHeader">
               <h2>Altitude</h2>
@@ -113,6 +113,7 @@
                 <button id="altSequenceModeBtn" type="button">Sequence</button>
               </div>
               <span id="plotQueueLabel"></span>
+              <button id="expandAltitudeBtn" class="plotExpandBtn" type="button" aria-label="Expand Altitude plot">Expand</button>
             </div>
             <div class="altitudeChart">
               <p id="plotTargetLabel" aria-live="polite" hidden></p>
@@ -149,6 +150,7 @@
             <div class="panelHeader">
               <h2>Sky</h2>
               <span>azimuth/elevation</span>
+              <button id="expandSkyBtn" class="plotExpandBtn" type="button" aria-label="Expand Sky plot">Expand</button>
             </div>
             <div class="skyChart">
               <ul class="skyPriorityLegend" aria-label="Sky map priority colors">
@@ -159,7 +161,9 @@
                 <li style="--swatch: var(--sky-blue)">P&gt;50</li>
                 <li style="--swatch: var(--sky-muted)" title="OSURC scores and targets without a priority rank">OSURC / none</li>
               </ul>
-              <canvas id="skyCanvas" width="520" height="520"></canvas>
+              <div class="skyPlotArea">
+                <canvas id="skyCanvas" width="520" height="520"></canvas>
+              </div>
             </div>
           </div>
         </section>
