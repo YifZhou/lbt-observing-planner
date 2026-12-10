@@ -6,11 +6,15 @@ import WebKit
 final class PlannerApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate,
     WKScriptMessageHandlerWithReply
 {
-    private let dataDirectory = ProcessInfo.processInfo.environment["LBT_PLANNER_DATA_DIR"].map {
-        URL(fileURLWithPath: $0, isDirectory: true)
-    } ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    private static let defaultDataDirectory = FileManager.default
+        .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("LBT Observing Planner", isDirectory: true)
+    private let launchDataPath = ProcessInfo.processInfo.environment["LBT_PLANNER_DATA_DIR"]
+    private let dataDirectoryKey = "RunDataDirectory"
     private let lastRunKey = "LastObservingRun"
+    private var dataDirectory = PlannerApp.defaultDataDirectory
+    private var previousFolder: (directory: URL, runName: String)?
+    private var usingFallbackDirectory = false
     private var runName = "default"
     private var window: NSWindow!
     private var webView: WKWebView?
@@ -23,6 +27,9 @@ final class PlannerApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, W
 
     private var runsDirectory: URL { dataDirectory.appendingPathComponent("runs", isDirectory: true) }
     private var logURL: URL { dataDirectory.appendingPathComponent("launcher.log") }
+    private var usingDefaultDirectory: Bool {
+        dataDirectory.resolvingSymlinksInPath().path == Self.defaultDataDirectory.resolvingSymlinksInPath().path
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
@@ -39,11 +46,26 @@ final class PlannerApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, W
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         let savedRun = UserDefaults.standard.string(forKey: lastRunKey) ?? "default"
-        let suppliedRun = ProcessInfo.processInfo.environment["LBT_PLANNER_DATA_DIR"] != nil
-        let knownRun = validRunName(savedRun) && (
-            suppliedRun || FileManager.default.fileExists(atPath: runsDirectory.appendingPathComponent(savedRun).path)
-        )
-        startRun(knownRun ? savedRun : "default")
+        if let launchDataPath {
+            dataDirectory = URL(fileURLWithPath: launchDataPath, isDirectory: true)
+            startRun(validRunName(savedRun) ? savedRun : "default")
+            return
+        }
+        var unavailablePath: String?
+        if let savedPath = UserDefaults.standard.string(forKey: dataDirectoryKey) {
+            var isDirectory: ObjCBool = false
+            if FileManager.default.fileExists(atPath: savedPath, isDirectory: &isDirectory),
+               isDirectory.boolValue, FileManager.default.isWritableFile(atPath: savedPath) {
+                dataDirectory = URL(fileURLWithPath: savedPath, isDirectory: true)
+            } else {
+                unavailablePath = savedPath
+            }
+        }
+        usingFallbackDirectory = unavailablePath != nil
+        startRun(preferredRun(savedRun, in: dataDirectory))
+        if let unavailablePath {
+            showError("The saved run folder is unavailable", "The planner opened its default folder. Reconnect or choose the saved folder again when it is available.\n\n\(unavailablePath)")
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -71,6 +93,11 @@ final class PlannerApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, W
         let file = NSMenu(title: "File")
         let open = file.addItem(withTitle: "Open or Create Run…", action: #selector(chooseRun), keyEquivalent: "o")
         open.target = self
+        file.addItem(.separator())
+        let changeFolder = file.addItem(withTitle: "Change Run Folder…", action: #selector(chooseDataDirectory), keyEquivalent: "")
+        changeFolder.target = self
+        let resetFolder = file.addItem(withTitle: "Use Default Run Folder", action: #selector(resetDataDirectory), keyEquivalent: "")
+        resetFolder.target = self
         let finder = file.addItem(withTitle: "Show Runs in Finder", action: #selector(showRuns), keyEquivalent: "")
         finder.target = self
         let edit = NSMenu(title: "Edit")
@@ -90,10 +117,25 @@ final class PlannerApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, W
         name.range(of: "^[a-z0-9][a-z0-9_-]{0,39}$", options: .regularExpression) != nil
     }
 
+    private func availableRuns(in directory: URL) -> [String] {
+        let runs = directory.appendingPathComponent("runs", isDirectory: true)
+        let entries = (try? FileManager.default.contentsOfDirectory(
+            at: runs, includingPropertiesForKeys: [.isDirectoryKey], options: .skipsHiddenFiles
+        )) ?? []
+        return entries.filter {
+            validRunName($0.lastPathComponent) && (try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+        }.map(\.lastPathComponent).sorted()
+    }
+
+    private func preferredRun(_ name: String, in directory: URL) -> String {
+        let names = availableRuns(in: directory)
+        return names.contains(name) ? name : names.first ?? "default"
+    }
+
     @objc private func chooseRun() {
+        guard previousFolder == nil else { return }
         let picker = NSComboBox(frame: CGRect(x: 0, y: 0, width: 280, height: 26))
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: runsDirectory.path)) ?? []
-        picker.addItems(withObjectValues: names.filter(validRunName).sorted())
+        picker.addItems(withObjectValues: availableRuns(in: dataDirectory))
         picker.stringValue = runName
         let alert = NSAlert()
         alert.messageText = "Open or create an observing run"
@@ -113,6 +155,63 @@ final class PlannerApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, W
                 if saved { self.startRun(name) }
                 else { self.showError("The current run could not be saved", "Finish any refresh or resolve the save error before switching runs.") }
             }
+        }
+    }
+
+    @objc private func chooseDataDirectory() {
+        guard previousFolder == nil else { return }
+        let picker = NSOpenPanel()
+        picker.message = "Choose a data folder or its runs subfolder."
+        picker.prompt = "Use Folder"
+        picker.directoryURL = dataDirectory
+        picker.canChooseFiles = false
+        picker.canChooseDirectories = true
+        picker.canCreateDirectories = true
+        picker.beginSheetModal(for: window) { result in
+            guard result == .OK, let selected = picker.url else { return }
+            if selected.lastPathComponent != "runs" && selected.deletingLastPathComponent().lastPathComponent == "runs" {
+                self.showError("Choose a run library", "Select the runs folder or the data folder that contains it.")
+                return
+            }
+            let directory = selected.lastPathComponent == "runs" ? selected.deletingLastPathComponent() : selected
+            self.changeDataDirectory(to: directory)
+        }
+    }
+
+    @objc private func resetDataDirectory() {
+        if usingDefaultDirectory, previousFolder == nil, launchDataPath == nil {
+            UserDefaults.standard.removeObject(forKey: dataDirectoryKey)
+            UserDefaults.standard.set(runName, forKey: lastRunKey)
+            usingFallbackDirectory = false
+            return
+        }
+        changeDataDirectory(to: Self.defaultDataDirectory)
+    }
+
+    private func changeDataDirectory(to selected: URL) {
+        let directory = selected.resolvingSymlinksInPath().standardizedFileURL
+        guard previousFolder == nil, directory.path != dataDirectory.resolvingSymlinksInPath().standardizedFileURL.path else { return }
+        saveCurrentRun { saved in
+            guard self.previousFolder == nil else { return }
+            guard saved else {
+                self.showError("The current run could not be saved", "Finish any refresh or resolve the save error before changing folders.")
+                return
+            }
+            let runs = directory.appendingPathComponent("runs", isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: runs, withIntermediateDirectories: true)
+            } catch {
+                self.showError("Could not use the selected folder", error.localizedDescription)
+                return
+            }
+            guard FileManager.default.isWritableFile(atPath: directory.path),
+                  FileManager.default.isWritableFile(atPath: runs.path) else {
+                self.showError("Could not use the selected folder", "Choose a location the planner can write to.")
+                return
+            }
+            self.previousFolder = (self.dataDirectory, self.runName)
+            self.dataDirectory = directory
+            self.startRun(self.preferredRun(self.runName, in: directory))
         }
     }
 
@@ -158,8 +257,7 @@ final class PlannerApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, W
             process.standardError = log
             try process.run()
         } catch {
-            stopBackend()
-            showError("Could not start the planner", error.localizedDescription)
+            failRun("Could not start the planner", detail: error.localizedDescription)
             return
         }
 
@@ -223,10 +321,18 @@ final class PlannerApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, W
         log = nil
     }
 
-    private func failRun(_ title: String) {
+    private func failRun(_ title: String, detail: String? = nil) {
+        let detail = detail ?? "See \(logURL.path) for details."
         stopBackend()
-        window.contentView = NSTextField(labelWithString: "Use File → Open or Create Run to retry.")
-        showError(title, "See \(logURL.path) for details.")
+        if let previousFolder {
+            self.previousFolder = nil
+            dataDirectory = previousFolder.directory
+            startRun(previousFolder.runName)
+            showError(title, "Reopened the previous run folder.\n\n\(detail)")
+        } else {
+            window.contentView = NSTextField(labelWithString: "Use File → Open or Create Run to retry.")
+            showError(title, detail)
+        }
     }
 
     private func loadPlanner(_ url: URL, token: String) {
@@ -280,7 +386,18 @@ final class PlannerApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, W
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView === self.webView else { return }
         loaded = true
-        if ProcessInfo.processInfo.environment["LBT_PLANNER_DATA_DIR"] == nil {
+        let changedFolder = previousFolder != nil
+        previousFolder = nil
+        guard launchDataPath == nil else { return }
+        if changedFolder {
+            usingFallbackDirectory = false
+            if usingDefaultDirectory {
+                UserDefaults.standard.removeObject(forKey: dataDirectoryKey)
+            } else {
+                UserDefaults.standard.set(dataDirectory.path, forKey: dataDirectoryKey)
+            }
+        }
+        if !usingFallbackDirectory {
             UserDefaults.standard.set(runName, forKey: lastRunKey)
         }
     }

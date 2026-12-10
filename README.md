@@ -6,11 +6,13 @@ The LBT Observing Planner is a local web app for preparing and carrying out obse
 
 ## macOS App
 
-Download the Apple Silicon ZIP from [GitHub Releases](https://github.com/YifZhou/lbt-observing-planner/releases), extract it, and move **LBT Observing Planner.app** to Applications. The preview targets macOS 13 or later, bundles Python, and runs the planner in its own window. Install Google Chrome and use an internet connection for **Update from OSURC**.
+Download the Apple Silicon ZIP from [GitHub Releases](https://github.com/YifZhou/lbt-observing-planner/releases), extract it, and move **LBT Observing Planner.app** to Applications. The preview targets macOS 13 or later, bundles Python, and runs the planner in its own window. **Update from OSURC** needs an internet connection. If Chrome is unavailable, Selenium Manager can download Chrome for Testing and its driver on the first refresh.
 
 The preview is ad-hoc signed. If macOS blocks the first launch, verify the ZIP against the release's SHA-256 file, then use **System Settings → Privacy & Security → Open Anyway** after attempting to launch. [Apple's first-launch instructions](https://support.apple.com/en-us/102445)
 
-Use **File → Open or Create Run** to switch runs. The app resumes the last run when it opens again. **File → Show Runs in Finder** opens `~/Library/Application Support/LBT Observing Planner/runs/`. To carry over an existing named run, close the source planner and the Mac app, copy that run's folder from your checkout into this folder, then open it by name in the app. You can also exchange status with collaborators through **Export exchange file** and **Import file**.
+Use **File → Open or Create Run** to switch runs. In v0.1.2, use **File → Change Run Folder** to choose a data folder or its `runs/` subfolder. The app remembers that location and opens runs there in place. To use runs from a source checkout, choose its project folder and stop any source planner server using the same run first.
+
+**File → Show Runs in Finder** opens the current location. **File → Use Default Run Folder** returns to `~/Library/Application Support/LBT Observing Planner/runs/`. You can exchange status with collaborators through **Export exchange file** and **Import file**.
 
 ## Features
 
