@@ -4,6 +4,14 @@
 
 The LBT Observing Planner is a local web app for preparing and carrying out observations at the Large Binocular Telescope. It builds on Prof. Mark Whittle's original LBTO planning spreadsheet. Use it to review target visibility and program instructions, organize a night's sequence, and keep track of observations between nights.
 
+## macOS App
+
+Download the Apple Silicon ZIP from [GitHub Releases](https://github.com/YifZhou/lbt-observing-planner/releases), extract it, and move **LBT Observing Planner.app** to Applications. The preview targets macOS 13 or later, bundles Python, and runs the planner in its own window. Install Google Chrome and use an internet connection for **Update from OSURC**.
+
+The preview is ad-hoc signed. If macOS blocks the first launch, verify the ZIP against the release's SHA-256 file, then use **System Settings → Privacy & Security → Open Anyway** after attempting to launch. [Apple's first-launch instructions](https://support.apple.com/en-us/102445)
+
+Use **File → Open or Create Run** to switch runs. The app resumes the last run when it opens again. **File → Show Runs in Finder** opens `~/Library/Application Support/LBT Observing Planner/runs/`. To carry over an existing named run, close the source planner and the Mac app, copy that run's folder from your checkout into this folder, then open it by name in the app. You can also exchange status with collaborators through **Export exchange file** and **Import file**.
+
 ## Features
 
 - Import OSURC target lists and program readmes for LBC, LUCI, MODS, PEPSI, and SHARK-VIS.
@@ -147,6 +155,15 @@ The Moon warning combines Moon illumination, Moon altitude, and target-Moon sepa
 Keep run data, downloaded readmes, exchange files, and observing documents out of commits. These files can contain active program details and observing status. Store them under `runs/`, which Git ignores.
 
 ## Development Notes
+
+To build the macOS ZIP on a Mac with the Xcode command-line tools, use a clean native Python environment and install the packaging dependency:
+
+```bash
+python -m pip install -r requirements.txt 'pyinstaller==6.22.3'
+bash macos/build.sh 0.1.0
+```
+
+The build generates the icon from `macos/MakeIcon.swift` and puts the signed ZIP and checksum in `dist/`. Set `PYTHON` to a specific interpreter or `OUTPUT_DIR` to another output folder.
 
 Run the syntax checks and regression tests from the repository root.
 

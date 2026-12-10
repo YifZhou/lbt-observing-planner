@@ -1090,7 +1090,7 @@ class Handler(SimpleHTTPRequestHandler):
             if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
                 self.send_json({"ok": False, "error": "Expected date YYYY-MM-DD"}, HTTPStatus.BAD_REQUEST)
                 return
-            if not SCRAPER.exists():
+            if not getattr(sys, "frozen", False) and not SCRAPER.exists():
                 self.send_json({"ok": False, "error": "lbt_selenium_extractor.py not found"}, HTTPStatus.NOT_FOUND)
                 return
             if not self.try_catalog_lock():
@@ -1104,9 +1104,12 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_json({"ok": False, "error": "Unknown endpoint"}, HTTPStatus.NOT_FOUND)
 
     def run_scraper(self, payload: dict[str, Any], date: str) -> tuple[dict[str, Any], HTTPStatus]:
+        command = [sys.executable, "--scrape", date] if getattr(sys, "frozen", False) else [
+            sys.executable, str(SCRAPER), date,
+        ]
         try:
             result = subprocess.run(
-                [sys.executable, str(SCRAPER), date],
+                command,
                 cwd=INPUT_DIR,
                 capture_output=True,
                 text=True,
@@ -1128,19 +1131,25 @@ class Handler(SimpleHTTPRequestHandler):
         return response, HTTPStatus.OK
 
 
-def main() -> None:
-    global RUN_NAME, DATA_DIR, INPUT_DIR, STATE_FILE
+def main(handler: type[Handler] = Handler) -> None:
+    global ROOT, RUNS_DIR, OLD_DATA_DIR, WORKBOOK, RUN_NAME, DATA_DIR, INPUT_DIR, STATE_FILE
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--run", metavar="NAME", type=run_name, help="create or resume a named observing run")
+    parser.add_argument("--data-dir", type=Path, help="directory containing runs and reference files")
     args = parser.parse_args()
+    if args.data_dir is not None:
+        ROOT = args.data_dir.expanduser().resolve()
+        RUNS_DIR = ROOT / "runs"
+        OLD_DATA_DIR = ROOT / "data"
+        WORKBOOK = ROOT / "reference" / WORKBOOK.name
     RUN_NAME = args.run
     DATA_DIR, INPUT_DIR = run_directories(RUN_NAME)
     STATE_FILE = DATA_DIR / "state.json"
 
     run_lock = lock_named_run() if RUN_NAME else nullcontext()
-    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as httpd, run_lock:
+    with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as httpd, run_lock:
         load_state()
         print(f"LBT observing planner: http://127.0.0.1:{httpd.server_port}", flush=True)
         if RUN_NAME:

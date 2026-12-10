@@ -449,7 +449,9 @@ async function copySequence() {
   }
 
   try {
-    await navigator.clipboard.writeText(text);
+    const nativeCopy = window.webkit?.messageHandlers?.copyQueue;
+    if (nativeCopy) await nativeCopy.postMessage(text);
+    else await navigator.clipboard.writeText(text);
     els.sequenceCopyStatus.textContent = "Queue copied";
   } catch (error) {
     console.warn("Could not copy queue", error);
@@ -3554,7 +3556,13 @@ function makeStatusExport() {
 }
 
 function downloadJson(filename, data) {
-  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+  const text = JSON.stringify(data, null, 2);
+  const nativeExport = window.webkit?.messageHandlers?.exportJson;
+  if (nativeExport) {
+    nativeExport.postMessage({ filename, text }).catch((error) => console.warn("Could not export JSON", error));
+    return;
+  }
+  const blob = new Blob([text], { type: "application/json" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = filename;
