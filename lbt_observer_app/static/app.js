@@ -39,7 +39,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     "dateInput", "timeInput", "timeSlider", "sliderPreview", "timeMinusBtn", "timePlusBtn", "utTime", "lbtLocalTime", "observerLocalTime", "zoneInput", "nowBtn", "saveBtn", "rebuildBtn",
     "instrumentTabs", "searchInput", "statusFilter", "flagFilter", "targetLimit", "upOnly", "hideDone", "manualTargetBtn",
     "nightStats", "summaryCards", "altCanvas", "altitudeLegend", "altTargetsModeBtn", "altSequenceModeBtn", "altAzCanvas", "skyCanvas", "targetTable",
-    "plannerPlots", "expandAltitudeBtn", "expandSkyBtn",
+    "plannerPlots", "expandAltitudeBtn", "expandSkyBtn", "restoreAltitudeBtn", "restoreSkyBtn",
     "targetCount", "plotTargetLabel", "plotQueueLabel", "selectedTitle", "selectedMeta", "warningBadges", "diagnosticsGrid",
     "queueBtn", "notesBox", "sequenceList", "copySequenceBtn", "sequenceCopyStatus", "clearSequenceBtn",
     "sequenceStartInput", "sequenceStartZone", "sequenceStartSelectedBtn", "addOverheadBtn",
@@ -71,6 +71,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   await loadState();
   els.searchInput.value = "";
   wireEvents();
+  wirePlanning();
   setInterval(updateLbtLocalReadout, 30000);
   render();
   observePlannerPlotSizes();
@@ -85,7 +86,11 @@ async function loadState() {
 
 function applyState(data) {
   state = data;
+  undoStack.length = 0;
+  state.plans ||= [];
+  state.observingLog ||= [];
   state.meta ||= {};
+  $("lockedNotice").hidden = !state.readOnly;
   state.readmes ||= [];
   state.readmeNotes ||= {};
   state.sequence ||= [];
@@ -180,8 +185,13 @@ function wireEvents() {
   els.readmesViewBtn.addEventListener("click", () => setView("readmes"));
   els.altTargetsModeBtn.addEventListener("click", () => setAltitudeMode("targets"));
   els.altSequenceModeBtn.addEventListener("click", () => setAltitudeMode("sequence"));
-  els.expandAltitudeBtn.addEventListener("click", () => toggleExpandedPlot("altitude"));
-  els.expandSkyBtn.addEventListener("click", () => toggleExpandedPlot("sky"));
+  for (const [name, expand, restore] of plotControls()) {
+    expand.addEventListener("click", () => toggleExpandedPlot(name));
+    restore.addEventListener("click", () => {
+      toggleExpandedPlot(null);
+      expand.focus({ preventScroll: true });
+    });
+  }
   els.altCanvas.addEventListener("click", handleAltitudeCanvasClick);
   els.sequenceTimeline.addEventListener("click", (event) => selectPlannerTarget(sequencePlotRowAt(event)?.target?.id));
   for (const canvas of [els.altCanvas, els.sequenceTimeline]) {
@@ -230,12 +240,14 @@ function wireEvents() {
   });
   els.copySequenceBtn.addEventListener("click", copySequence);
   els.clearSequenceBtn.addEventListener("click", () => {
+    checkpoint();
     state.sequence = [];
     state.meta.sequenceStartUtc = "";
     renderAndSave();
   });
   els.sequenceStartInput.addEventListener("change", setSequenceStartFromInput);
   els.sequenceStartSelectedBtn.addEventListener("click", () => {
+    checkpoint();
     state.meta.sequenceStartUtc = selectedUtc().toISOString();
     renderAndSave();
   });
@@ -279,7 +291,7 @@ function wireEvents() {
 }
 
 function handleHotkey(event) {
-  if (refreshTask || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+  if ($("toolsDialog").open || !els.manualTargetModal.classList.contains("hidden") || refreshTask || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
   if (isTypingTarget(event.target)) return;
   const key = event.key.toLowerCase();
   if (key === "arrowleft") {
@@ -293,6 +305,7 @@ function handleHotkey(event) {
     return;
   }
   if ((state.meta.activeView || "planner") !== "planner") return;
+  if (["q", "d", "t"].includes(key) && (state.readOnly || !renderedTableRows.some(t => t.id === selectedId))) return;
   if (key === "q") {
     event.preventDefault();
     toggleSelectedQueue();
@@ -318,6 +331,7 @@ function isTypingTarget(node) {
 
 function toggleSelectedQueue() {
   if (!selectedId) return;
+  checkpoint();
   if (isTargetQueued(selectedId)) {
     removeTargetFromSequence(selectedId, { advanceStart: true });
   } else {
@@ -355,6 +369,7 @@ function syncSlitPaControls(value) {
 }
 
 function shiftSelectedTime(deltaMinutes) {
+  $("followNow").checked = false;
   const current = zonedLocalToUtc(state.meta.selectedLocalTime || `${state.meta.date}T00:00`, state.meta.timezone);
   const shifted = new Date(current.getTime() + deltaMinutes * 60 * 1000);
   const parts = localPartsFromUtc(shifted, state.meta.timezone);
@@ -404,7 +419,6 @@ function getTarget(id) {
 
 function normalizeSequence(sequence, idMap = new Map()) {
   const validIds = new Set(state.targets.map((t) => t.id));
-  const seenTargets = new Set();
   const out = [];
   (sequence || []).forEach((entry) => {
     if (isOverheadEntry(entry)) {
@@ -412,6 +426,7 @@ function normalizeSequence(sequence, idMap = new Map()) {
       out.push({
         type: "overhead",
         id: entry.id || overheadId(),
+        ...(entry.label ? { label: String(entry.label) } : {}),
         minutes: Math.max(1, Number.isFinite(minutes) && minutes !== 0 ? minutes : 30)
       });
       return;
@@ -419,8 +434,7 @@ function normalizeSequence(sequence, idMap = new Map()) {
     const oldId = typeof entry === "string" ? entry : entry?.targetId || entry?.id;
     if (typeof oldId !== "string" || !oldId) return;
     const targetId = idMap.get(oldId) ?? oldId;
-    if (validIds.has(targetId) && !seenTargets.has(targetId)) {
-      seenTargets.add(targetId);
+    if (validIds.has(targetId)) {
       out.push(targetId);
     }
   });
@@ -470,7 +484,8 @@ function isTargetQueued(id) {
 function removeTargetFromSequence(id, options = {}) {
   const idx = state.sequence.findIndex((entry) => sequenceEntryTargetId(entry) === id);
   const firstDurationHours = idx === 0 ? sequenceEntryDurationHours(state.sequence[0]) : 0;
-  state.sequence = state.sequence.filter((entry) => sequenceEntryTargetId(entry) !== id);
+  if (idx < 0) return;
+  state.sequence.splice(idx, 1);
   if (!state.sequence.length) {
     state.meta.sequenceStartUtc = "";
   } else if (options.advanceStart && idx === 0 && validSequenceStart(state.meta.sequenceStartUtc)) {
@@ -485,7 +500,7 @@ function isOverheadEntry(entry) {
 function sequenceEntryDurationHours(entry) {
   if (isOverheadEntry(entry)) return Math.max(1, Number(entry.minutes) || 30) / 60;
   const target = sequenceEntryTarget(entry);
-  return target ? Math.max(0.08, Number(target.visitHours) || 0.25) : 0;
+  return target ? visitHours(target) : 0;
 }
 
 function sequenceSchedule() {
@@ -494,7 +509,7 @@ function sequenceSchedule() {
   return state.sequence.map((entry, index) => {
     const durationHours = sequenceEntryDurationHours(entry);
     const start = new Date(cursor);
-    const end = new Date(start.getTime() + durationHours * 3600 * 1000);
+    const end = new Date(start.getTime() + Math.round(durationHours * 3600000));
     const target = sequenceEntryTarget(entry);
     const item = { entry, index, target, start, end, durationHours, targetIndex: target ? targetIndex++ : -1 };
     cursor = end;
@@ -535,11 +550,12 @@ function syncSequenceStartInput() {
   const zone = state.meta.timezone || "UTC";
   const start = validSequenceStart(state.meta.sequenceStartUtc) ? new Date(state.meta.sequenceStartUtc) : selectedUtc();
   const parts = localPartsFromUtc(start, zone);
-  els.sequenceStartInput.value = `${parts.date}T${parts.time.slice(0, 5)}`;
+  els.sequenceStartInput.value = `${parts.date}T${parts.time.slice(0, 5)}:${pad2(start.getUTCSeconds())}`;
   els.sequenceStartZone.textContent = `(${timezoneLabel(zone)})`;
 }
 
 function setSequenceStartFromInput() {
+  checkpoint();
   const value = els.sequenceStartInput.value;
   if (!value) {
     state.meta.sequenceStartUtc = "";
@@ -552,15 +568,15 @@ function setSequenceStartFromInput() {
 function zonedLocalToUtc(localText, zone) {
   const [date, time] = localText.split("T");
   const [y, m, d] = date.split("-").map(Number);
-  const [hh, mm] = (time || "00:00").split(":").map(Number);
-  if (zone === "UTC") return new Date(Date.UTC(y, m - 1, d, hh, mm || 0));
-  if (zone === "TUCSON") return new Date(Date.UTC(y, m - 1, d, hh + 7, mm || 0));
-  if (zone === "BROWSER") return new Date(y, m - 1, d, hh, mm || 0);
+  const [hh, mm, ss = 0] = (time || "00:00").split(":").map(Number);
+  if (zone === "UTC") return new Date(Date.UTC(y, m - 1, d, hh, mm || 0, ss));
+  if (zone === "TUCSON") return new Date(Date.UTC(y, m - 1, d, hh + 7, mm || 0, ss));
+  if (zone === "BROWSER") return new Date(y, m - 1, d, hh, mm || 0, ss);
   const zoneName = zone === "ET" ? "America/New_York" : "UTC";
-  let guess = new Date(Date.UTC(y, m - 1, d, hh, mm || 0));
+  let guess = new Date(Date.UTC(y, m - 1, d, hh, mm || 0, ss));
   for (let i = 0; i < 2; i++) {
     const off = tzOffsetMs(guess, zoneName);
-    guess = new Date(Date.UTC(y, m - 1, d, hh, mm || 0) - off);
+    guess = new Date(Date.UTC(y, m - 1, d, hh, mm || 0, ss) - off);
   }
   return guess;
 }
@@ -597,6 +613,20 @@ function zonedDateParts(date, timeZone) {
     .reduce((parts, part) => (parts[part.type] = part.value, parts), {});
 }
 
+function protectPreview() {
+  if (!state.readOnly) return;
+  const selectors = [
+    "#saveBtn", "#scrapeBtn", "#rebuildBtn", "#importBtn", "#manualTargetBtn", "#plansBtn",
+    "#recordBtn", "#targetMinutes", "#resetVisit", "#queueBtn", "#notesBox", "#readmeNotesBox",
+    "#readmeSelect", ".statusButtons button", ".priorityInput", ".visitInput", ".statusCycle",
+    "#clearSequenceBtn", ".sequenceStartControl", "#sequenceList", "[data-resume]"
+  ];
+  for (const control of document.querySelectorAll(selectors.join(","))) {
+    control.inert = true;
+    control.classList.add("lockedControl");
+  }
+}
+
 function render() {
   if (!state) return;
   clearSliderPreview();
@@ -607,6 +637,7 @@ function render() {
   renderWorkspace();
   renderSummary();
   renderNight();
+  syncPlanning();
   if (state.meta.activeView === "planner") {
     renderSequence();
     renderFilteredTargets();
@@ -619,6 +650,7 @@ function render() {
     renderReadmeIndex();
     renderReadmeWorkspace();
   }
+  protectPreview();
 }
 
 function renderSliderPreview(minutes) {
@@ -754,6 +786,7 @@ function solarEventsForSelectedNight(instant) {
   const events = {
     sunset: findSunAltitudeCrossing(new Date(midnight.getTime() - 12 * 3600 * 1000), midnight, -0.833, "down"),
     astroDusk: findSunAltitudeCrossing(new Date(midnight.getTime() - 12 * 3600 * 1000), midnight, -18, "down"),
+    nauticalDawn: findSunAltitudeCrossing(midnight, new Date(+midnight + 12 * 3600000), -12, "up"),
     astroDawn: findSunAltitudeCrossing(midnight, new Date(midnight.getTime() + 12 * 3600 * 1000), -18, "up"),
     sunrise: findSunAltitudeCrossing(midnight, new Date(midnight.getTime() + 12 * 3600 * 1000), -0.833, "up")
   };
@@ -864,11 +897,11 @@ function renderTabs() {
 function renderSummary() {
   const targets = instrumentTargets();
   const active = targets.filter((t) => !isDone(t));
-  const up = active.filter((t) => (metricsCache.get(t.id)?.alt || -90) > 20);
+  const up = active.filter(t => metricsCache.get(t.id)?.alt > (state.meta.upAltitude ?? 30));
   const doneHours = targets.filter((t) => isObserved(t)).reduce((s, t) => s + (Number(t.visitHours) || 0), 0);
   const cards = [
     ["Active", active.length],
-    ["Up now", up.length],
+    [`Up >${state.meta.upAltitude ?? 30}°`, up.length],
     ["Done hours", fmt(doneHours, 2)]
   ];
   els.summaryCards.innerHTML = cards.map(([k, v]) => `<div class="metric"><b>${k}</b><strong>${escapeHtml(String(v))}</strong></div>`).join("");
@@ -890,8 +923,9 @@ function renderNight() {
     ["Sunset", formatSolarEventTimes(events.sunset)],
     ["Astro dark", formatSolarEventTimes(events.astroDusk)],
     ["Astro dawn", formatSolarEventTimes(events.astroDawn)],
+    ["Nautical dawn", formatSolarEventTimes(events.nauticalDawn)],
     ["Sunrise", formatSolarEventTimes(events.sunrise)]
-  ].map(([k, v]) => `<div class="${["Sunset", "Astro dark", "Astro dawn", "Sunrise"].includes(k) ? "nightEvent" : ""}"><b>${k}</b><span>${v}</span></div>`).join("");
+  ].map(([k, v]) => `<div class="${["Sunset", "Astro dark", "Astro dawn", "Nautical dawn", "Sunrise"].includes(k) ? "nightEvent" : ""}"><b>${k}</b><span>${v}</span></div>`).join("");
 }
 
 function instrumentTargets() {
@@ -913,13 +947,14 @@ function visibleTargets() {
       })) return false;
     }
     if (!passesCoordinateConstraints(t, query.constraints)) return false;
-    if (els.hideDone?.checked && isDone(t)) return false;
-    if (els.upOnly?.checked && !(m.alt > 0)) return false;
+    if (els.hideDone?.checked && !["observed", "skip"].includes(statusMode) && isDone(t)) return false;
+    if (els.upOnly?.checked && !(m.alt > (state.meta.upAltitude ?? 30))) return false;
+    if (statusMode === "partial" && t.status !== "partial") return false;
     if (statusMode === "observed" && !isObserved(t)) return false;
     if (statusMode === "queued" && !isTargetQueued(t.id)) return false;
     if (statusMode === "todo" && effectiveTargetStatus(t) !== "todo") return false;
     if (statusMode === "skip" && t.status !== "skip") return false;
-    if (statusMode === "active" && (t.status === "observed" || t.status === "skip")) return false;
+    if (statusMode === "active" && isDone(t)) return false;
     if (!passesFlagFilter(t, flagMode)) return false;
     return true;
   });
@@ -1077,6 +1112,7 @@ function scoreTarget(t) {
 }
 
 function applyTargetFilters() {
+  els.hideDone.disabled = ["observed", "skip"].includes(els.statusFilter.value);
   const rows = visibleTargets();
   if (rows.length === renderedTableRows.length && rows.every((target, i) => target === renderedTableRows[i])) return;
   renderFilteredTargets(rows);
@@ -1085,6 +1121,10 @@ function applyTargetFilters() {
 function renderFilteredTargets(rows = visibleTargets()) {
   renderPlots(rows);
   renderTable(rows);
+  applyColumns();
+  protectPreview();
+  const visible = rows.some(t => t.id === selectedId);
+  $("targetCount").textContent = `${rows.length} shown${selectedId && !visible ? " · selection hidden, shortcuts off" : ""}`;
 }
 
 function wireTargetTable() {
@@ -1092,12 +1132,13 @@ function wireTargetTable() {
   const targetRow = (event) => event.target.closest("tr[data-id]");
   tbody.addEventListener("click", (event) => {
     const row = targetRow(event);
-    if (!row || event.target.closest(".priorityInput")) return;
+    if (!row || event.target.closest(".priorityInput, .visitInput")) return;
     if (event.target.closest(".statusCycle")) cycleStatus(row.dataset.id);
     else selectPlannerTarget(row.dataset.id);
   });
   tbody.addEventListener("change", (event) => {
     const row = targetRow(event);
+    if (row && event.target.matches(".visitInput")) return editVisit(getTarget(row.dataset.id), event.target);
     if (!row || !event.target.matches(".priorityInput")) return;
     updateTarget(row.dataset.id, {
       priority: toNum(event.target.value),
@@ -1107,6 +1148,7 @@ function wireTargetTable() {
   tbody.addEventListener("dragstart", (event) => {
     const row = targetRow(event);
     if (!row) return;
+    if (state.readOnly) return event.preventDefault();
     draggedTargetId = row.dataset.id;
     event.dataTransfer.effectAllowed = "move";
   });
@@ -1144,22 +1186,24 @@ function renderTable(rows) {
     th.dataset.dir = active ? state.meta.sortDir : "";
   });
   if (!rows.length) {
-    tbody.innerHTML = `<tr><td colspan="14" class="emptyCell">No targets loaded. Run Update from OSURC, or import scraper output.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="14" class="emptyCell">${instrumentTargets().length ? "No matches. Adjust the filters." : "No targets loaded for this instrument."}</td></tr>`;
     return;
   }
   tbody.innerHTML = rows.map((target) => {
     const m = metricsCache.get(target.id) || {};
     const deltaT = targetDeltaTHours(target, m);
     const selected = target.id === selectedId ? "selected" : "";
+    const note = target.prioritySource === "manual" ? "" : target.priorityNote;
+    const priorityHint = note || (isOsurcScore(target) ? "OSURC score · higher is better. Enter a rank to override." : "Edit priority rank · lower is better.");
     return `<tr data-id="${escapeHtml(target.id)}" draggable="true" class="${selected}">
       <td><div class="targetName"><strong>${escapeHtml(target.targetName)}</strong></div></td>
       <td><button class="statusCycle" title="Cycle todo, queued, and observed">${statusBadge(target.status, isTargetQueued(target.id))}</button></td>
       <td class="coordCell">${escapeHtml(raShort(target))}</td>
       <td class="coordCell">${escapeHtml(decShort(target))}</td>
       <td>${escapeHtml(target.programName || "")}</td>
-      <td class="numericCell"><input class="priorityInput" type="number" step="0.1" value="${escapeHtml(target.priority ?? "")}" title="${isOsurcScore(target) ? "OSURC score · higher is better. Enter a rank to override." : "Edit priority rank · lower is better."}"></td>
+      <td class="numericCell"><input class="priorityInput" type="number" step="0.1" value="${escapeHtml(target.priority ?? "")}" placeholder="${note ? (note.includes("grid") ? "Grid" : "Multi") : ""}" title="${escapeHtml(priorityHint)}"></td>
       <td class="numericCell" title="${haCellTitle(target, m)}">${fmt(m.haHours, 2)}</td>
-      <td class="numericCell">${fmt(Number(target.visitHours), 2)}</td>
+      <td class="numericCell"><input class="visitInput" type="number" min="0.001" step="any" aria-label="Visit minutes for ${escapeHtml(target.targetName)}" value="${minuteValue(target)}" title="${visitTitle(target)}"></td>
       <td class="numericCell warningCell ${deltaTWarningClass(m, deltaT)}" title="${deltaTTitle(target, m, deltaT)}">${fmt(deltaT, 2)}</td>
       <td class="numericCell warningCell ${altWarningClass(m)}" title="${altWarningTitle(m)}">${fmt(m.alt)}</td>
       <td class="numericCell warningCell ${airmassWarningClass(m)}" title="${airmassWarningTitle(m)}">${fmt(m.airmass, 2)}</td>
@@ -1247,7 +1291,7 @@ function hourAngleWindowLabel(windows) {
 function targetDeltaTHours(target, m = metricsCache.get(target.id) || {}) {
   if (!Number.isFinite(m.haHours)) return NaN;
   const end = hourAngleEnd(hourAngleWindows(target), m.haHours);
-  return end - m.haHours - (Number(target.visitHours) || 0);
+  return end - m.haHours - visitHours(target);
 }
 
 function deltaTWarningClass(m, deltaT) {
@@ -1264,7 +1308,7 @@ function deltaTTitle(target, m, deltaT) {
   const end = hourAngleEnd(windows, m.haHours);
   if (!Number.isFinite(end)) return `Outside allowed HA windows (${hourAngleWindowLabel(windows)})`;
   const cutoff = windows.length ? "HA window end" : "default HA cutoff";
-  return `ΔT = ${cutoff} ${fmt(end, 2)} - HA ${fmt(m.haHours, 2)} - visit ${fmt(Number(target.visitHours) || 0, 2)} = ${fmt(deltaT, 2)} hr`;
+  return `ΔT = ${cutoff} ${fmt(end, 2)} - HA ${fmt(m.haHours, 2)} - visit ${fmt(visitHours(target), 2)} = ${fmt(deltaT, 2)} hr`;
 }
 
 function haCellTitle(target, m) {
@@ -1316,10 +1360,13 @@ function cycleStatus(id) {
 function setTargetStatus(id, status) {
   const target = getTarget(id);
   if (!target) return;
+  checkpoint(target);
   const next = String(status || "").toLowerCase();
   if (next === "queued") {
-    target.status = "";
-    target.observedAt = "";
+    if (target.status !== "partial") {
+      target.status = "";
+      target.observedAt = "";
+    }
     if (!isTargetQueued(id)) {
       if (!validSequenceStart(state.meta.sequenceStartUtc)) state.meta.sequenceStartUtc = selectedUtc().toISOString();
       state.sequence.push(id);
@@ -1327,13 +1374,10 @@ function setTargetStatus(id, status) {
     renderAndSave();
     return;
   }
-  if (isTargetQueued(id)) {
-    removeTargetFromSequence(id, { advanceStart: true });
-  }
-  updateTarget(id, {
-    status: next,
-    observedAt: next === "observed" ? new Date().toISOString() : ""
-  });
+  if (isTargetQueued(id)) removeTargetFromSequence(id, { advanceStart: true });
+  target.status = next === "observed" && isTargetQueued(id) ? "partial" : next;
+  target.observedAt = next === "observed" ? new Date().toISOString() : "";
+  renderAndSave();
 }
 
 function moveTargetBefore(sourceId, targetId) {
@@ -1397,7 +1441,7 @@ function addManualTarget(event) {
   const raDeg = parseManualRa(els.manualRa.value);
   const decDeg = parseManualDec(els.manualDec.value);
   const priority = toNum(els.manualPriority.value);
-  const visitHours = toNum(els.manualVisit.value);
+  const visitHours = toNum(els.manualVisit.value) / 60;
   const haLimitHours = toNum(els.manualHaLimit.value);
   if (!name) return showManualTargetError("Target name is required.");
   if (!Number.isFinite(raDeg) || raDeg < 0 || raDeg >= 360) return showManualTargetError("RA is invalid.");
@@ -1449,6 +1493,10 @@ function nextManualOrder(instrument) {
 
 function renderSelected() {
   const target = getTarget(selectedId);
+  $("targetMinutes").value = target ? minuteValue(target) : "";
+  $("targetMinutes").disabled = !target;
+  $("resetVisit").disabled = !target?.visitSource || !(target.catalogVisitHours > 0);
+  $("recordBtn").disabled = !target;
   if (!target) {
     els.selectedTitle.textContent = "Target";
     els.selectedMeta.innerHTML = "";
@@ -1465,10 +1513,12 @@ function renderSelected() {
     ["Program", target.programName || ""],
     ["Partner", partnerForTarget(target)],
     ["Priority source", isOsurcScore(target) ? "OSURC score (higher is better)" : target.prioritySource || ""],
+    ...(target.priorityNote ? [["README priority", target.priorityNote]] : []),
     ["RA, Dec", coordLine(target)],
     ["Alt / Airmass", `${fmt(m.alt)} deg / ${fmt(m.airmass, 2)}`],
     ["HA", `${fmt(m.haHours, 2)} hr`],
-    ["Visit", target.visitHours ? `${fmt(Number(target.visitHours), 2)} hr` : ""],
+    ["Visit", visitTitle(target)],
+    ["Progress", progressLabel(target)],
     ["ΔT", Number.isFinite(deltaT) ? `${fmt(deltaT, 2)} hr` : ""],
     ["Moon sep.", `${fmt(m.moonSep, 0)} deg`],
     ["Sky V", Number.isFinite(m.skyMag) ? `${fmt(m.skyMag, 1)} mag/arcsec2` : ""],
@@ -1535,16 +1585,23 @@ function targetWarnings(target, includeReadme = false) {
   } else if (m.alt < 30 || m.airmass > 2) {
     warnings.push({ code: "airmass", label: "X>2", detail: `Airmass ${fmt(m.airmass, 2)} above 2.0`, level: m.airmass > 3 ? "bad" : "warn" });
   }
+  if (target.priorityNote && target.prioritySource !== "manual") {
+    warnings.push({code:"priority", label:"rank", detail:target.priorityNote + " · check README", level:"warn"});
+  }
+  if (target.absentFromSnapshot) warnings.push({code:"catalog", label:"old", detail:"Absent from latest catalog", level:"warn"});
+  if (!(target.visitHours > 0)) warnings.push({code:"duration", label:"est.", detail:"Missing visit. Schedule assumes 15 min", level:"warn"});
   const windows = hourAngleWindows(target);
   if (Number.isFinite(m.haHours) && !Number.isFinite(hourAngleEnd(windows, m.haHours))) {
     warnings.push({ code: "ha", label: "HA", detail: `Outside allowed HA windows (${hourAngleWindowLabel(windows)})`, level: "warn" });
+  } else if (targetDeltaTHours(target, m) < visitHours(target) * 0.00273791) {
+    warnings.push({code:"ha", label:"ΔT", detail:windows.length ? "Visit exceeds HA window" : "Visit exceeds default +3 h HA cutoff", level:"warn"});
   }
   const moon = moonRisk(target);
   if (moon.level) {
     warnings.push({
       code: "moon",
       label: moon.level === "bad" ? "Moon" : "moon",
-      detail: `Moon: sep ${fmt(m.moonSep, 0)} deg, illum ${fmt(m.moonIllum * 100, 0)}%, alt ${fmt(m.moonAlt, 0)} deg`,
+      detail: `${moon.nearLimit ? "Verify Moon limit · " : ""}Moon: sep ${fmt(m.moonSep, 0)} deg, illum ${fmt(m.moonIllum * 100, 0)}%, alt ${fmt(m.moonAlt, 0)} deg`,
       level: moon.level
     });
   }
@@ -1572,13 +1629,12 @@ function targetWarnings(target, includeReadme = false) {
   return warnings;
 }
 
-function moonRisk(target) {
-  const m = metricsCache.get(target.id) || {};
+function moonRisk(target, m = metricsCache.get(target.id) || {}, explicit = moonLimitForTarget(target)) {
   if (!Number.isFinite(m.moonSep) || !Number.isFinite(m.moonIllum) || !Number.isFinite(m.moonAlt)) return {};
-  const explicit = moonLimitForTarget(target);
   if (Number.isFinite(explicit) && m.moonSep < explicit && m.moonAlt > -6) {
     return { level: "bad", score: 1 };
   }
+  if (m.moonAlt > -6 && m.moonSep < explicit + 2.5) return {level:"warn", nearLimit:true};
   const altitudeFactor = m.moonAlt > 0 ? 1 : m.moonAlt > -6 ? 0.35 : 0;
   const sepFactor = clamp((70 - m.moonSep) / 55, 0, 1);
   const score = m.moonIllum * altitudeFactor * sepFactor;
@@ -1614,43 +1670,18 @@ function renderSequence() {
   const targetCount = state.sequence.filter((entry) => !isOverheadEntry(entry)).length;
   els.copySequenceBtn.disabled = targetCount === 0;
   els.sequenceCopyStatus.textContent = "";
+  const schedule = sequenceSchedule();
+  renderScheduleSummary(schedule);
   for (const [idx, entry] of state.sequence.entries()) {
     const t = sequenceEntryTarget(entry);
     if (t) targetNumber += 1;
     const order = targetNumber;
     const isOverhead = isOverheadEntry(entry);
-    const programName = String(t?.programName || "").trim();
-    const m = t ? (metricsCache.get(t.id) || {}) : {};
-    const visitLabel = isOverhead
-      ? `${fmt(sequenceEntryDurationHours(entry), 2)} hr`
-      : Number.isFinite(Number(t.visitHours)) ? `${fmt(Number(t.visitHours), 2)} hr · ${fmt(m.alt)} deg` : `visit unset · ${fmt(m.alt)} deg`;
     const li = document.createElement("li");
     li.draggable = true;
     li.dataset.index = String(idx);
     li.className = isOverhead ? "sequenceOverhead" : "";
-    li.innerHTML = isOverhead ? `
-      <div class="seqName"><strong>Overhead</strong><span>${visitLabel}</span></div>
-      <div class="seqActions">
-        <input class="overheadMinutes" type="number" min="1" step="1" value="${escapeHtml(String(Math.round(Number(entry.minutes) || 30)))}" aria-label="Overhead minutes">
-        <button data-act="up">Up</button>
-        <button data-act="down">Down</button>
-        <button data-act="remove">Remove</button>
-      </div>` : `
-      <div class="seqName">
-        <div class="seqTarget">
-          <input class="seqOrder" type="number" min="1" max="${targetCount}" step="1" value="${order}"
-            aria-label="Queue position for ${escapeHtml(t.targetName)}" title="Edit position and press Enter to move">
-          <strong>${escapeHtml(t.targetName)}</strong>
-          ${programName ? `<span class="seqProgram">· ${escapeHtml(programName)}</span>` : ""}
-        </div>
-        <span class="seqVisit">${visitLabel}</span>
-      </div>
-      <div class="seqActions">
-        <button data-act="up">Up</button>
-        <button data-act="down">Down</button>
-        <button data-act="done">Done</button>
-        <button data-act="remove">Remove</button>
-      </div>`;
+    renderVisitRow(li, schedule[idx], order, targetCount);
     const orderInput = li.querySelector(".seqOrder");
     li.addEventListener("dragstart", (event) => {
       if (orderInput && document.activeElement === orderInput) {
@@ -1662,7 +1693,7 @@ function renderSequence() {
     });
     if (orderInput) {
       orderInput.addEventListener("blur", () => {
-        if (!moveSequenceTarget(t.id, orderInput.valueAsNumber)) orderInput.value = String(order);
+        if (!moveSequenceTarget(order - 1, orderInput.valueAsNumber)) orderInput.value = String(order);
       });
       orderInput.addEventListener("keydown", (event) => {
         if (event.key === "Escape") orderInput.value = String(order);
@@ -1693,6 +1724,7 @@ function renderSequence() {
     if (overheadInput) {
       overheadInput.addEventListener("click", (event) => event.stopPropagation());
       overheadInput.addEventListener("change", () => {
+        checkpoint();
         entry.minutes = Math.max(1, Number(overheadInput.value) || 30);
         renderAndSave();
       });
@@ -1722,7 +1754,7 @@ function drawSequenceTimeline(base = selectedUtc()) {
   const targetCount = schedule.filter((item) => item.target).length;
   ctx.fillStyle = PLOT_COLORS.text;
   ctx.font = "600 12px system-ui";
-  ctx.fillText(`${targetCount} targets / ${fmt(sequenceTotalHours(), 2)} hr`, 8, 15);
+  ctx.fillText(`${targetCount} visits / ${fmt(sequenceTotalHours(), 2)} hr`, 8, 15);
 }
 
 function drawMiniTwilightBands(ctx, pad, w, h, start) {
@@ -1747,6 +1779,7 @@ function drawMiniTwilightBands(ctx, pad, w, h, start) {
 }
 
 function addSequenceOverhead() {
+  checkpoint();
   if (!validSequenceStart(state.meta.sequenceStartUtc)) {
     state.meta.sequenceStartUtc = selectedUtc().toISOString();
   }
@@ -1769,16 +1802,17 @@ function overheadInsertIndex(date) {
 
 function moveSequenceEntry(from, to) {
   if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to < 0 || from >= state.sequence.length || to >= state.sequence.length || from === to) return;
+  checkpoint();
   const [entry] = state.sequence.splice(from, 1);
   state.sequence.splice(to, 0, entry);
   renderAndSave();
 }
 
-function moveSequenceTarget(id, position) {
+function moveSequenceTarget(from, position) {
   const targets = state.sequence.filter((entry) => !isOverheadEntry(entry));
-  const from = targets.findIndex((entry) => sequenceEntryTargetId(entry) === id);
   const to = position - 1;
   if (from < 0 || !Number.isInteger(to) || to < 0 || to >= targets.length || from === to) return false;
+  checkpoint();
   const [entry] = targets.splice(from, 1);
   targets.splice(to, 0, entry);
   // Position numbers count targets only. Leave overheads in their schedule slots.
@@ -1791,15 +1825,19 @@ function moveSequenceTarget(id, position) {
 function sequenceAction(idx, action) {
   const entry = state.sequence[idx];
   const id = sequenceEntryTargetId(entry);
+  if (action === "log") return openRecord(sequenceSchedule()[idx]);
+  checkpoint(getTarget(id));
+  if (action === "repeat") state.sequence.splice(idx + 1, 0, id);
   const firstDurationHours = idx === 0 ? sequenceEntryDurationHours(entry) : 0;
   if (action === "up" && idx > 0) [state.sequence[idx - 1], state.sequence[idx]] = [state.sequence[idx], state.sequence[idx - 1]];
   if (action === "down" && idx < state.sequence.length - 1) [state.sequence[idx + 1], state.sequence[idx]] = [state.sequence[idx], state.sequence[idx + 1]];
   if (action === "remove") state.sequence.splice(idx, 1);
   if (action === "done") {
-    updateTarget(id, { status: "observed", observedAt: new Date().toISOString() }, false);
+    state.sequence.splice(idx, 1);
+    Object.assign(getTarget(id), { status: isTargetQueued(id) ? "partial" : "observed", observedAt: new Date().toISOString() });
   }
   if (!state.sequence.length) state.meta.sequenceStartUtc = "";
-  if (action === "remove" && idx === 0 && state.sequence.length && validSequenceStart(state.meta.sequenceStartUtc)) {
+  if (["remove", "done"].includes(action) && idx === 0 && state.sequence.length && validSequenceStart(state.meta.sequenceStartUtc)) {
     state.meta.sequenceStartUtc = new Date(new Date(state.meta.sequenceStartUtc).getTime() + firstDurationHours * 3600 * 1000).toISOString();
   }
   renderAndSave();
@@ -1943,16 +1981,35 @@ function renderReadmeWorkspace() {
   els.readmeNotesBox.value = state.readmeNotes[readme.id] || "";
 }
 
+function plotControls() {
+  return [
+    ["altitude", els.expandAltitudeBtn, els.restoreAltitudeBtn],
+    ["sky", els.expandSkyBtn, els.restoreSkyBtn],
+  ];
+}
+
 function toggleExpandedPlot(plot) {
   const grid = els.plannerPlots;
-  if (grid.dataset.expanded === plot) delete grid.dataset.expanded;
-  else grid.dataset.expanded = plot;
-  for (const [name, button] of [["altitude", els.expandAltitudeBtn], ["sky", els.expandSkyBtn]]) {
-    const expanded = grid.dataset.expanded === name;
-    const panelName = name === "sky" ? "Sky" : "Altitude";
-    button.textContent = expanded ? "Restore" : "Expand";
-    button.setAttribute("aria-label", expanded ? "Restore all plots" : `Expand ${panelName} plot`);
+  if (plot === null || grid.dataset.expanded === plot) {
+    delete grid.dataset.expanded;
+    delete grid.dataset.span;
+  } else if (grid.dataset.span === plot) {
+    delete grid.dataset.span;
+    grid.dataset.expanded = plot;
+  } else {
+    delete grid.dataset.expanded;
+    grid.dataset.span = plot;
   }
+  for (const [name, button, restore] of plotControls()) {
+    const label = name === "sky" ? "Sky" : "Altitude";
+    const full = grid.dataset.expanded === name;
+    const wide = grid.dataset.span === name;
+    restore.hidden = !wide;
+    button.textContent = full ? "Restore" : wide ? "Full width" : "Expand";
+    button.title = full ? "Restore all plots" : wide ? `Show ${label} at full width` : `Expand ${label} into Alt-Az`;
+    button.setAttribute("aria-label", button.title);
+  }
+  renderPlots(renderedTableRows);
   if (grid.dataset.expanded && window.matchMedia("(max-width: 1180px)").matches) {
     grid.scrollIntoView({ block: "start" });
   }
@@ -1977,6 +2034,7 @@ function observePlannerPlotSizes() {
   for (const canvas of [els.altCanvas, els.altAzCanvas, els.skyCanvas, els.sequenceTimeline]) {
     observer.observe(canvas);
   }
+  observer.observe(els.skyCanvas.parentElement);
   window.addEventListener("resize", requestRedraw);
 }
 
@@ -1984,7 +2042,7 @@ function renderPlots(rows = visibleTargets(), context = currentObservingContext(
   const start = lbtNightWindowStart(context.date);
   const expanded = els.plannerPlots.dataset.expanded;
   if (expanded !== "sky") drawAltitudePlot(rows, context, metrics, start);
-  if (!expanded) drawAltAzPlot(rows, context, metrics, start);
+  if (!expanded && !els.plannerPlots.dataset.span) drawAltAzPlot(rows, context, metrics, start);
   if (expanded !== "altitude") drawSkyPlot(rows, context, metrics);
 }
 
@@ -2114,7 +2172,7 @@ function drawLargeSequenceTimeline(ctx, w, h, base, start, schedule, trackTarget
   const targetCount = schedule.filter((item) => item.target).length;
   ctx.fillStyle = PLOT_COLORS.text;
   ctx.font = "14px system-ui";
-  ctx.fillText(`${targetCount} targets / ${fmt(sequenceTotalHours(), 2)} hr`, 8, 22);
+  ctx.fillText(`${targetCount} visits / ${fmt(sequenceTotalHours(), 2)} hr`, 8, 22);
   drawAltitudeTimeAxis(ctx, pad, w, h, start);
 }
 
@@ -2138,7 +2196,7 @@ function layoutSequenceRows(ctx, w, h, pad, start, schedule, maxColumn = Infinit
   ctx.textBaseline = "middle";
   const rows = inWindow.map((item, index) => {
     const prefix = item.target ? `${item.targetIndex + 1}. ` : "";
-    const name = item.target?.targetName || "Overhead";
+    const name = item.target?.targetName || item.entry.label || "Overhead";
     const title = `${prefix}${name} · ${fmt(item.durationHours, 2)} hr`;
     const center = pad.t + 4 + (index + 0.5) * rowH;
     if (rowH <= 0 || maxLabelWidth <= 0 || center <= lastLabelBottom + 1) return { item, title };
@@ -2787,6 +2845,11 @@ function uniqueTargets(targets) {
 
 function drawSkyPlot(rows, context, metrics) {
   const canvas = els.skyCanvas;
+  // A single CSS pixel size also keeps WebKit square during splitter drags.
+  const area = canvas.parentElement;
+  const side = Math.min(area.clientWidth, area.clientHeight);
+  if (!side) return;
+  canvas.style.width = canvas.style.height = side + "px";
   const { ctx, w, h } = setupCanvas(canvas, { minWidth: 1, minHeight: 1 });
   fillCanvas(ctx, w, h);
   const cx = w / 2;
@@ -3561,16 +3624,22 @@ function wrap180(x) {
 function updateTarget(id, patch, doRender = true) {
   const target = getTarget(id);
   if (!target) return;
+  checkpoint(target);
   Object.assign(target, patch);
   if (patch.status !== undefined && ["observed", "done", "skip"].includes(String(patch.status).toLowerCase())) {
     removeTargetFromSequence(id, { advanceStart: true });
   }
+  if (patch.status === "observed" && isTargetQueued(id)) target.status = "partial";
   if (doRender) renderAndSave();
 }
 
 function makeStatusExport() {
   return {
     kind: "lbt-status-exchange",
+    plans: state.plans || [],
+    observingLog: state.observingLog || [],
+    cutoffMode: state.meta.cutoffMode || "none",
+    cutoffUtc: state.meta.cutoffUtc || "",
     exportedAt: new Date().toISOString(),
     sequenceStartUtc: state.meta.sequenceStartUtc || "",
     sequence: state.sequence.map((entry) => typeof entry === "string" ? entry : { ...entry }),
@@ -3589,6 +3658,8 @@ function makeStatusExport() {
       prioritySource: t.prioritySource || "",
       manualOrder: t.manualOrder ?? null,
       readmeId: t.readmeId || "",
+      visitHours: t.visitHours,
+      visitSource: t.visitSource || "",
       queued: isTargetQueued(t.id)
     }))
   };
@@ -3614,13 +3685,23 @@ async function importFile(event) {
   if (!file) return;
   const text = await file.text();
   await refreshTask;
-  if (file.name.toLowerCase().endsWith(".csv")) {
-    importCsv(text, file.name);
-  } else {
-    importJson(JSON.parse(text));
+  const previous = JSON.stringify(state);
+  try {
+    if (file.name.toLowerCase().endsWith(".csv")) {
+      importCsv(text, file.name);
+    } else {
+      importJson(JSON.parse(text));
+    }
+    undoStack.length = 0;
+    $("followNow").checked = false;
+    renderAndSave();
+  } catch (error) {
+    applyState(JSON.parse(previous));
+    render();
+    setStateStamp(`Import failed: ${error.message}`);
+  } finally {
+    event.target.value = "";
   }
-  event.target.value = "";
-  renderAndSave();
 }
 
 function importJson(data) {
@@ -3635,21 +3716,35 @@ function importJson(data) {
       const target = matchExchangeTarget(row);
       if (row.id) idMap.set(row.id, target?.id || "");
       if (!target) continue;
+      if (row.visitHours > 0 && Number.isFinite(row.visitHours) &&
+          (row.visitSource || (row.queued && row.visitHours !== target.visitHours))) {
+        target.visitHours = row.visitHours;
+        target.visitSource = row.visitSource || "exchange";
+      }
+      const keepPriority = target.prioritySource === "manual" ||
+        (target.prioritySource?.startsWith("readme:") && row.prioritySource !== "manual");
       const legacyQueued = String(row.status || "").toLowerCase() === "queued";
       Object.assign(target, {
         status: legacyQueued ? "" : row.status || "",
         notes: row.notes || target.notes || "",
         observedAt: row.observedAt || "",
-        priority: row.priority ?? target.priority,
-        prioritySource: row.prioritySource || target.prioritySource || "",
+        priority: keepPriority ? target.priority : row.priority ?? target.priority,
+        prioritySource: keepPriority ? target.prioritySource : row.prioritySource || target.prioritySource || "",
         manualOrder: row.manualOrder ?? target.manualOrder,
         readmeId: row.readmeId || target.readmeId || ""
       });
       if (row.queued === true || legacyQueued) queued.push(target.id);
       else if (row.queued === false && !Array.isArray(data.sequence)) removeTargetFromSequence(target.id);
     }
+    applyProgramPriorities();
+    if (Array.isArray(data.plans) || Array.isArray(data.observingLog)) importObservingData(data, idMap);
     if (Array.isArray(data.sequence)) {
       state.sequence = normalizeSequence(data.sequence, idMap);
+      if (state.sequence.length !== data.sequence.length) throw new Error("Unmatched queue entries. Check the catalog.");
+      if (data.cutoffMode) {
+        state.meta.cutoffMode = data.cutoffMode;
+        state.meta.cutoffUtc = data.cutoffUtc || "";
+      }
       state.meta.sequenceStartUtc = validSequenceStart(data.sequenceStartUtc) ? data.sequenceStartUtc : "";
       const firstTarget = sequenceTargets()[0];
       if (firstTarget && state.meta.sequenceStartUtc) {
@@ -3662,7 +3757,7 @@ function importJson(data) {
         selectedId = firstTarget.id;
       }
     } else {
-      state.sequence = normalizeSequence([...state.sequence, ...queued]);
+      state.sequence = normalizeSequence([...state.sequence, ...queued.filter(id => !isTargetQueued(id))]);
       if (validSequenceStart(data.sequenceStartUtc)) state.meta.sequenceStartUtc = data.sequenceStartUtc;
     }
     if (!state.sequence.length) state.meta.sequenceStartUtc = "";
@@ -3719,19 +3814,43 @@ function mergeImportedTargets(currentTargets, incomingTargets) {
     return id === target.id ? target : { ...target, id };
   });
   state.targets = mergeByIdentity(all);
+  applyProgramPriorities();
   const byIdentity = new Map(state.targets.map((target) => [targetIdentity(target), target.id]));
   const idMap = new Map();
   for (const target of currentTargets) {
     if (!idMap.has(target.id)) idMap.set(target.id, byIdentity.get(targetIdentity(target)));
   }
   state.sequence = normalizeSequence(state.sequence, idMap);
+  for (const plan of state.plans || []) plan.sequence = normalizeSequence(plan.sequence, idMap);
+  for (const row of state.observingLog || []) row.targetId = idMap.get(row.targetId) || row.targetId;
   selectedId = idMap.get(selectedId) || selectedId;
+}
+
+// A CSV or exchange import can supply a new OSURC score between server refreshes.
+function applyProgramPriorities() {
+  if (!state.readmes?.length) return;
+  for (const target of state.targets) {
+    if (!isOsurcScore(target)) continue;
+    const r = findReadmeForTarget(target);
+    if (!r || r.instrument !== target.instrument) continue;
+    const key = String(target.targetName || "").toLowerCase().trim()
+      .replace(/\.(xml|fits?|txt|csv|jpeg|jpg|png)$/, "").replace(/^gaia\s*dr3\s*/, "").replace(/[^a-z0-9]/g, "");
+    const rank = r.targetPriorities?.[key];
+    const note = r.priorityNotes?.[key];
+    if (!Number.isFinite(rank) && !note) continue;
+    target.osurcScore = target.priority;
+    target.priority = rank ?? null;
+    target.priorityNote = note;
+    target.prioritySource = "readme:" + (r.projectId || r.filename);
+    target.readmeId = r.id;
+  }
 }
 
 function targetFromScraperRow(row, instrument, source) {
   const raDeg = parseRa(row.ra || row.RA || row.raText);
   const decDeg = parseDec(row.dec || row.Dec || row.decText);
   const name = row.target_name || row.targetName || row.object || "Unknown";
+  const hours = toNum(row.duration) > 10 ? toNum(row.duration) / 60 : toNum(row.duration);
   return {
     id: hash(`${source}|${instrument}|${name}|${raDeg}|${decDeg}`),
     source,
@@ -3747,7 +3866,8 @@ function targetFromScraperRow(row, instrument, source) {
     decDeg,
     raText: degToHms(raDeg),
     decText: degToDms(decDeg),
-    visitHours: toNum(row.duration) > 10 ? toNum(row.duration) / 60 : toNum(row.duration),
+    visitHours: hours,
+    catalogVisitHours: hours,
     haLimitHours: null,
     notes: "",
     readmeId: "",
@@ -3782,6 +3902,14 @@ function mergeTargetRecords(older, newer) {
   });
   if (![null, undefined, ""].includes(older?.priority) && [null, undefined, ""].includes(newer?.priority)) {
     merged.priority = older.priority;
+  }
+  if (older.prioritySource === "manual" && newer.prioritySource !== "manual") {
+    merged.priority = older.priority;
+    merged.prioritySource = "manual";
+  }
+  if (older.visitSource && !newer.visitSource) {
+    merged.visitHours = older.visitHours;
+    merged.visitSource = older.visitSource;
   }
   return merged;
 }
@@ -3818,7 +3946,7 @@ function rebuildFromFiles() {
 
 async function refreshCatalog() {
   // Keep the saved snapshot and the returned catalog in sync during the refresh.
-  const controls = document.querySelectorAll(".shell, .timebar");
+  const controls = document.querySelectorAll(".shell, .timebar, .workspaceBar");
   controls.forEach((el) => { el.inert = true; });
   try {
     if (!await saveState(false)) return;
@@ -3832,6 +3960,7 @@ async function refreshCatalog() {
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     applyState(data);
     render();
+    return true;
   } catch (error) {
     setStateStamp(`Refresh failed: ${error.message}`);
   } finally {
@@ -3843,6 +3972,17 @@ function osurcNightDate(date) {
   return localPartsFromUtc(lbtNightWindowStart(date), "TUCSON").date;
 }
 
+function showProgress(stage, completed = 0, total = 0) {
+  const meter = $("importMeter");
+  $("importStage").textContent = total ? `${stage} · ${completed} / ${total}` : stage;
+  if (total > 0) {
+    meter.max = total;
+    meter.value = completed;
+  } else {
+    meter.removeAttribute("value");
+  }
+}
+
 async function runScraper() {
   const night = osurcNightDate(selectedUtc());
   if (!confirm(`Update from OSURC for the LBT evening of ${night} MST?`)) return;
@@ -3850,6 +3990,21 @@ async function runScraper() {
   els.rebuildBtn.disabled = true;
   els.scrapeLog.style.display = "block";
   els.scrapeLog.textContent = "Running scraper...";
+  $("importProgress").hidden = false;
+  showProgress("Opening OSURC…");
+  let polling = true;
+  async function poll() {
+    if (!polling) return;
+    try {
+      const res = await fetch("/api/scrape-progress", {headers: runHeaders()});
+      const data = await res.json();
+      if (polling && data.stage) showProgress(data.stage, data.completed, data.total);
+    } catch {
+      // A missed progress update does not cancel the scraper.
+    }
+    if (polling) setTimeout(poll, 400);
+  }
+  setTimeout(poll, 400);
   try {
     const res = await fetch("/api/run-scraper", {
       method: "POST",
@@ -3857,22 +4012,30 @@ async function runScraper() {
       body: JSON.stringify({ date: night, refresh: false })
     });
     const data = await res.json();
-    els.scrapeLog.textContent = `${data.ok ? "Done" : "Failed"}
+    polling = false;
+    els.scrapeLog.textContent = `${data.ok ? "Downloaded" : "Failed"}
 
 ${data.stdout || ""}
 ${data.stderr || data.error || ""}`;
     if (res.status === 412) showStateConflict(res.status);
-    if (res.ok && data.ok) await rebuildFromFiles();
+    if (res.ok && data.ok) {
+      showProgress("Applying README priorities and refreshing targets…");
+      const refreshed = await rebuildFromFiles();
+      const result = refreshed ? "Done" : "Catalog downloaded. Refresh failed.";
+      els.scrapeLog.textContent = result + "\n" + els.scrapeLog.textContent;
+    }
   } catch (error) {
     els.scrapeLog.textContent = `Scraper request failed: ${error.message}`;
   } finally {
+    polling = false;
+    $("importProgress").hidden = true;
     els.scrapeBtn.disabled = false;
     els.rebuildBtn.disabled = false;
   }
 }
 
 function scheduleSave() {
-  if (refreshTask) return;
+  if (state.readOnly || refreshTask) return;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => saveState(false), 500);
 }
@@ -3895,6 +4058,7 @@ function showStateConflict(status) {
 }
 
 function saveState(show) {
+  if (state.readOnly) return Promise.resolve(false);
   clearTimeout(saveTimer);
   state.meta.selectedTargetId = selectedId;
   const body = JSON.stringify(state);
@@ -3935,13 +4099,14 @@ function isDone(t) {
 function effectiveTargetStatus(t) {
   if (isObserved(t)) return "observed";
   if ((t.status || "").toLowerCase() === "skip") return "skip";
+  if (t.status === "partial") return "partial";
   if (isTargetQueued(t.id)) return "queued";
   return "todo";
 }
 
 function statusBadge(status, queued = false) {
   const base = (status || "").toLowerCase();
-  const s = queued && !["observed", "done", "skip"].includes(base) ? "queued" : (base || "todo");
+  const s = queued && !["observed", "done", "skip", "partial"].includes(base) ? "queued" : (base || "todo");
   const cls = s === "done" ? "observed" : s;
   return `<span class="badge ${escapeHtml(cls)}">${escapeHtml(s)}</span>`;
 }

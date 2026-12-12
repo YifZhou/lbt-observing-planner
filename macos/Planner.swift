@@ -227,7 +227,7 @@ final class PlannerApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, W
     private func saveCurrentRun(_ completion: @escaping (Bool) -> Void) {
         guard loaded, let webView else { completion(true); return }
         webView.callAsyncJavaScript(
-            "return Boolean(state) && !refreshTask && !els.scrapeBtn.disabled && await saveState(false);",
+            "return Boolean(state) && (state.readOnly || (!refreshTask && !els.scrapeBtn.disabled && await saveState(false)));",
             arguments: [:], in: nil, in: .page
         ) { result in
             completion((try? result.get()) as? Bool == true)
@@ -243,7 +243,7 @@ final class PlannerApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, W
         let token = UUID().uuidString
         let process = Process()
         process.executableURL = resources.appendingPathComponent("backend/planner-backend")
-        process.arguments = ["--data-dir", dataDirectory.path, "--run", name, "--port", "0"]
+        process.arguments = ["--data-dir", dataDirectory.path, "--run", name, "--port", "0", "--preview-if-busy"]
         var environment = ProcessInfo.processInfo.environment
         environment["LBT_DESKTOP_TOKEN"] = token
         process.environment = environment

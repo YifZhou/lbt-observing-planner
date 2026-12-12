@@ -78,6 +78,114 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(updated["meta"]["sequenceStartUtc"], old["meta"]["sequenceStartUtc"])
         self.assertEqual(updated["readmeNotes"], old["readmeNotes"])
 
+    def test_refresh_remaps_repeats_plans_and_log_with_manual_visit(self):
+        original = server.scraper_row_to_target({"target_name": "A", "duration": 0.4}, "PEPSI", "old")
+        original.update(visitSource="manual", visitHours=0.61)
+        fresh = server.scraper_row_to_target({"target_name": "A", "duration": 0.5}, "PEPSI", "new")
+        switch = {"type": "overhead", "label": "Change", "minutes": 15}
+        queue = [original["id"], switch, original["id"]]
+        old = {
+            "targets": [original], "sequence": queue,
+            "plans": [{"name": "Test", "sequence": queue}],
+            "observingLog": [{"targetId": original["id"], "exposures": 2}],
+            "meta": {"cutoffMode": "astroDawn"},
+        }
+        result = server.carry_observer_state({"targets": [fresh]}, old)
+        self.assertEqual(result["sequence"], [fresh["id"], switch, fresh["id"]])
+        self.assertEqual(result["plans"][0]["sequence"], result["sequence"])
+        self.assertEqual(result["targets"][0]["visitHours"], 0.61)
+        self.assertEqual(result["targets"][0]["catalogVisitHours"], 0.5)
+        self.assertEqual(result["observingLog"][0]["targetId"], fresh["id"])
+        self.assertEqual(result["meta"]["cutoffMode"], "astroDawn")
+
+    def test_legacy_override_and_latest_snapshot_membership(self):
+        rows = [server.scraper_row_to_target(
+            {"target_name": name, "duration": 0.4}, "MODS", f"json:lbt_targets_2026_12_{day}.json"
+        ) for name, day in [("A", "01"), ("B", "02")]]
+        state = {"targets": [dict(row) for row in rows]}
+        for target in state["targets"]:
+            target.pop("catalogVisitHours")
+        state["targets"][0]["visitHours"] = 0.75
+        with patch.object(server, "read_targets_from_scraper_files", return_value=rows):
+            server.annotate_legacy_visits(state)
+        a, b = state["targets"]
+        self.assertEqual(a["visitSource"], "legacy")
+        self.assertTrue(a["absentFromSnapshot"])
+        self.assertNotIn("visitSource", b)
+        self.assertFalse(b["absentFromSnapshot"])
+        self.assertEqual(state["catalogSnapshot"]["source"], rows[1]["source"])
+
+
+    def test_program_ranks_and_conflicts(self):
+        text = """
+High Priority:
+    SN1: First object
+        Execution time: 1 hr
+Medium Priority:
+    SN2: Second
+Low Priority:
+    SN3: Third
+Hour Angle Restrictions:
+--- Priority #2 ----
+    N123, N234  -- 1 hour
+--- Priority #3 ----
+    N234, M82
+Calibrations:
+"""
+        notes = {}
+        ranks = server.extract_readme_target_priorities(text, notes)
+        self.assertEqual(ranks, {"sn1": 1, "sn2": 2, "sn3": 3, "n123": 2, "m82": 3})
+        self.assertEqual(notes["n234"], "Multiple ranks: P2, P3")
+
+    def test_table_formats(self):
+        examples = [
+            ("Target,Priority\nHD 12,P2", "hd12", 2),
+            ("Target name\tRA\tDec\tPriority\nA\t04:30:00 +16:00:01\t1", "a", 1),
+            ("Priority Target RA Dec\nP0 X1 01:00:00 00:00:00", "x1", 0),
+            ("Name GDR4_Source RA DEC Priority\nBH 1234567890123456789 0 0 High",
+             "gaiadr41234567890123456789", 1),
+            ("1. ZTF123 Priority: MEDIUM", "ztf123", 2),
+            ("A1:\n    observing file: A1/A1_HK.xml\n    priority: high", "a1hk", 1),
+        ]
+        for text, key, rank in examples:
+            with self.subTest(key=key):
+                self.assertEqual(server.extract_readme_target_priorities(text)[key], rank)
+
+    def test_readme_beats_score_preserves_manual_and_uses_exact_id(self):
+        first = {"id": "x", "instrument": "PEPSI", "filename": "Other.readme",
+                 "targetPriorities": {"hd12": 4}, "text": "HD12"}
+        second = {"id": "y", "instrument": "PEPSI", "filename": "Demo.readme",
+                  "targetPriorities": {"hd12": 1}}
+        base = dict(instrument="PEPSI", programName="Demo", targetName="HD12",
+                    priority=300, prioritySource="osurc", readmeLink="/Demo.readme")
+        targets = [dict(base), dict(base, priority=7, prioritySource="manual"),
+                   dict(base, targetName="HD123")]
+        server.attach_readmes(targets, [first, second])
+        self.assertEqual([t["priority"] for t in targets], [1, 7, 300])
+        self.assertEqual(targets[0]["osurcScore"], 300)
+        self.assertEqual(targets[0]["readmeId"], "y")
+
+    def test_locked_preview_then_retry(self):
+        with tempfile.TemporaryDirectory() as folder, contextlib.ExitStack() as stack:
+            directory = Path(folder)
+            state_file = directory / "state.json"
+            state_file.write_text('{"targets": [], "revision": 1}')
+            stack.enter_context(patch.multiple(server, STATE_FILE=state_file,
+                                               DATA_DIR=directory, RUN_NAME="default"))
+            backend = server.PlannerServer.__new__(server.PlannerServer)
+            with server.lock_named_run():
+                backend.acquire_run(stack, True)
+                self.assertTrue(backend.current_state()["readOnly"])
+                with self.assertRaises(SystemExit), server.lock_named_run():
+                    pass
+                state_file.write_text('{"targets": [], "revision": 2}')
+            latest = backend.current_state()
+            self.assertFalse(latest["readOnly"])
+            self.assertEqual(latest["revision"], 2)
+            with self.assertRaises(SystemExit), server.lock_named_run():
+                pass
+
+
 
 class ScraperTests(unittest.TestCase):
     def setUp(self):
@@ -88,6 +196,19 @@ class ScraperTests(unittest.TestCase):
                 raise
             self.skipTest("Install the optional scraper dependencies to run scraper tests")
         self.scraper = lbt_selenium_extractor
+
+    def test_progress_counts_parsed_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            progress = Path(directory) / "progress.json"
+            with patch.dict("os.environ", {"LBT_PROGRESS_PATH": str(progress)}):
+                extractor = self.scraper.LBTTargetsExtractor.__new__(self.scraper.LBTTargetsExtractor)
+                extractor._parse_target_row = Mock(return_value={"instrument": "MODS"})
+                table = Mock()
+                table.find_elements.return_value = ["header", "A", "B"]
+                extractor._extract_all_targets(table)
+                self.assertEqual(json.loads(progress.read_text()), {
+                    "stage": "Reading target rows", "completed": 2, "total": 2
+                })
 
     def test_scrape_selects_exact_osurc_date_values(self):
         for month, day, expected in ((12, 5, " 5"), (5, 26, "26")):

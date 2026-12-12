@@ -23,11 +23,12 @@ import subprocess
 import sys
 import time
 import zipfile
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Lock, RLock
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -82,7 +83,7 @@ def run_name(value: str) -> str:
 
 
 @contextmanager
-def lock_named_run():
+def lock_named_run(preview_if_busy=False):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     # Keep the same lock file across launches. The OS releases the lock when the server exits.
     with (DATA_DIR / ".planner.lock").open("a+b") as handle:
@@ -99,8 +100,12 @@ def lock_named_run():
         except OSError as exc:
             if exc.errno not in (errno.EACCES, errno.EAGAIN):
                 raise
+            if preview_if_busy and STATE_FILE.is_file():
+                handle.close()
+                yield False
+                return
             raise SystemExit(f"Run {RUN_NAME!r} is already open in another planner server.") from exc
-        yield
+        yield True
 
 
 def utc_stamp() -> str:
@@ -384,6 +389,7 @@ def parse_readme(path: Path) -> dict[str, Any]:
 
     instrument = normalize_instrument(instrument_raw or path.name)
     rid = stable_id("readme", path.name, project, instrument)
+    notes = {}
     return {
         "id": rid,
         "filename": path.name,
@@ -396,66 +402,162 @@ def parse_readme(path: Path) -> dict[str, Any]:
         "pi": pi,
         "conditions": conditions,
         "instructions": instructions,
-        "targetPriorities": extract_readme_target_priorities(compact),
+        "targetPriorities": extract_readme_target_priorities(compact, notes),
+        "priorityNotes": notes,
         "text": compact,
     }
 
 
-def extract_readme_target_priorities(text: str) -> dict[str, float]:
+def priority_rank(value: str) -> float | None:
+    word = value.strip().lower()
+    levels = {"high": 1, "medium": 2, "low": 3}
+    if word in levels:
+        return levels[word]
+    match = re.fullmatch(r"p?\s*(\d+(?:\.\d+)?)", word)
+    return float(match[1]) if match else None
+
+
+def extract_readme_target_priorities(text: str, notes=None) -> dict[str, float]:
+    """Return unambiguous target ranks. Keep conflicting setups separate."""
+    notes = {} if notes is None else notes
+    ranks = {}
+
+    def add(name, value):
+        key = normalize_target_key(name)
+        if key and value is not None:
+            ranks.setdefault(key, set()).add(value)
+
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    # Some PEPSI readmes list the star's rank alongside its hour-angle range.
-    # An explicit Priority column takes precedence when both formats occur.
-    priorities = {
-        source_id: float(rank)
-        for source_id, rank in re.findall(
-            r"^[ \t]*Gaia[ \t]+DR3[ \t]+(\d+)[ \t]+HA[ \t]*=[^\n(]+\(P(\d+)"
-            r"(?=[, \t)])[^\n)]*\)[ \t]*$",
-            text,
-            re.IGNORECASE | re.MULTILINE,
-        )
-    }
     lines = text.splitlines()
+    group = None
+    block = ""
+    script = ""
     for idx, line in enumerate(lines):
+        row = line.strip()
+        if not row:
+            continue
+        heading = re.fullmatch(
+            r"-*\s*(?:(high|medium|low)\s+priority|priority\s*#?\s*(\d+))\s*:?\s*-*",
+            row, re.I,
+        )
+        if heading:
+            group = priority_rank(heading[1] or heading[2])
+            continue
+        if group is not None:
+            # LBC comma lists and LUCI indented target: description groups.
+            names = re.split(r"\s+--", row, maxsplit=1)[0].strip().rstrip(",")
+            if re.match(r"^(calibrations|instructions|manifest|hour angle|finding charts)\b", row, re.I):
+                group = None
+            elif re.match(r"^execution time\b", row, re.I):
+                continue
+            elif re.match(r"^[\w.+*-]+:", row):
+                add(row.split(":", 1)[0], group)
+                continue
+            elif all(re.fullmatch(r"[\w.+*-]+", n.strip()) for n in names.split(",")):
+                for name in names.split(","):
+                    add(name, group)
+                continue
+            else:
+                group = None
+
+        if re.fullmatch(r"[\w.+*-]+:", row):
+            block, script = row[:-1], ""
+        file_row = re.fullmatch(r"observing file:\s*(\S+)", row, re.I)
+        if file_row:
+            script = Path(file_row[1]).stem
+        field = re.fullmatch(r"priority:\s*(\S+)", row, re.I)
+        if field and block:
+            add(block, priority_rank(field[1]))
+            add(script, priority_rank(field[1]))
+
+        named = re.fullmatch(r"(?:\d+[.)]\s+)?(\S+)\s+priority:\s*(\S+)", row, re.I)
+        if named:
+            add(named[1], priority_rank(named[2]))
+        ha = re.fullmatch(r"([\w.+*-]+):\s*HA\s*=.*\s(high|medium|low) priority", row, re.I)
+        if ha:
+            add(ha[1], priority_rank(ha[2]))
+            for script_name in re.findall(r"\b(" + re.escape(ha[1]) + r"_\w+)\.obs\b", text):
+                add(script_name, priority_rank(ha[2]))
+
+        if re.fullmatch(r"files, in order of priority:", row, re.I):
+            for item in lines[idx + 1:]:
+                if not item.strip():
+                    break
+                entry = re.match(r"\s*(\d+)\.\s+(\S+\.xml)\b", item, re.I)
+                if entry:
+                    add(entry[2], int(entry[1]))
+        single = re.search(r"\bone object,\s*(\S+)\s+with (high|medium|low) priority\b", row, re.I)
+        if single:
+            add(single[1], priority_rank(single[2]))
+            # Only accept a short name if the corresponding script is listed.
+            alias = re.split(r"[+-]", single[1])[0]
+            if re.search(r"^\s*" + re.escape(alias) + r"\.xml\b", text, re.M | re.I):
+                add(alias, priority_rank(single[2]))
+
+        if re.search(r"\bGDR4_Source\b", row, re.I):
+            columns = row.lower().split()
+            if "priority" in columns:
+                for data in lines[idx + 1:]:
+                    fields = data.split()
+                    if len(fields) != len(columns):
+                        continue
+                    source = fields[columns.index("gdr4_source")]
+                    if re.fullmatch(r"\d{15,20}", source):
+                        rank = priority_rank(fields[columns.index("priority")])
+                        add("GaiaDR4" + source, rank)
+                        add(fields[0], rank)
+            continue
+        if "(see grid)" in row.lower():
+            name = row.split(":", 1)[0].rsplit(None, 1)[0]
+            notes[normalize_target_key(name)] = "Time-dependent priority grid"
         if not looks_like_priority_header(line):
             continue
-        rows = lines[idx + 1: idx + 180]
-        if "," in line:
-            priorities.update(parse_delimited_priority_rows(line, rows, ","))
-        elif "\t" in line:
-            priorities.update(parse_delimited_priority_rows(line, rows, "\t"))
+        rows = lines[idx + 1:]
+        if "," in line or "\t" in line:
+            pairs = parse_delimited_priority_rows(line, rows, "," if "," in line else "\t")
         else:
-            priorities.update(parse_fixed_width_priority_rows(line, rows))
-    return priorities
+            pairs = parse_fixed_width_priority_rows(line, rows)
+        for name, rank in pairs:
+            add(name, rank)
+
+    # A numeric table takes precedence over the informal HA annotations.
+    for source, rank in re.findall(
+        r"^[ \t]*Gaia[ \t]+DR3[ \t]+(\d+)[ \t]+HA[ \t]*=[^\n(]+\(P(\d+)"
+        r"(?=[, \t)])[^\n)]*\)[ \t]*$", text, re.I | re.M,
+    ):
+        ranks.setdefault(source, {float(rank)})
+    for name, values in ranks.items():
+        if len(values) > 1:
+            notes[name] = "Multiple ranks: " + ", ".join(f"P{x:g}" for x in sorted(values))
+    return {name: next(iter(values)) for name, values in ranks.items() if len(values) == 1}
 
 
 def looks_like_priority_header(line: str) -> bool:
     lower = line.lower()
-    if "target" not in lower and "gaia" not in lower:
+    if "target" not in lower and "gaia" not in lower and not re.match(r"^\s*(name|object)\b", lower):
         return False
     if "sorted by priority" in lower or "prioritized by" in lower:
         return False
-    if "," in line and line.count(",") < 3:
-        return False
-    if "\t" in line and line.count("\t") < 3:
-        return False
     if "target list" in lower and not re.search(r"\b(ra|dec|j2000|source id|priority|pri)\b", lower):
         return False
+    if re.fullmatch(r"\s*(target(?: name)?|object|name)\s+(priority|pri)\s*", lower):
+        return True
     if "," not in line and "\t" not in line and not re.search(r"\b(ra|dec|j2000|source id)\b", lower):
         return False
     return bool(re.search(r"\b(priority|pri)\b", lower))
 
 
-def parse_delimited_priority_rows(header: str, rows: list[str], delimiter: str) -> dict[str, float]:
+def parse_delimited_priority_rows(header: str, rows: list[str], delimiter: str) -> list[tuple[str, float]]:
     try:
         header_cols = next(csv.reader([header], delimiter=delimiter))
     except csv.Error:
-        return {}
+        return []
     clean = [re.sub(r"\s+", " ", c.strip().lower()) for c in header_cols]
-    target_idx = next((i for i, c in enumerate(clean) if "target" in c or "source id" in c), None)
+    target_idx = next((i for i, c in enumerate(clean) if "target" in c or "source id" in c or c in ("object", "name")), None)
     priority_idx = next((i for i, c in enumerate(clean) if re.search(r"\b(priority|pri)\b", c)), None)
     if target_idx is None or priority_idx is None:
-        return {}
-    out: dict[str, float] = {}
+        return []
+    out = []
     for row in rows:
         # A blank line can separate observing setups for different targets.
         # End the table when prose resumes.
@@ -465,23 +567,28 @@ def parse_delimited_priority_rows(header: str, rows: list[str], delimiter: str) 
             cols = next(csv.reader([row], delimiter=delimiter))
         except csv.Error:
             continue
+        # Some PEPSI exports combine both coordinates in a single field.
+        if len(cols) + 1 == len(clean) and "ra" in clean and "dec" in clean:
+            ra = clean.index("ra")
+            if ra < len(cols) and re.search(r":\S+\s+[+-]?\d+:", cols[ra]):
+                cols.insert(ra + 1, "")
         if len(cols) <= max(target_idx, priority_idx):
             if out:
                 break
             continue
         name = cols[target_idx].strip()
-        priority = safe_float(cols[priority_idx])
+        priority = priority_rank(cols[priority_idx])
         key = normalize_target_key(name)
         if key and priority is not None:
-            out[key] = priority
+            out.append((key, priority))
     return out
 
 
-def parse_fixed_width_priority_rows(header: str, rows: list[str]) -> dict[str, float]:
+def parse_fixed_width_priority_rows(header: str, rows: list[str]) -> list[tuple[str, float]]:
     lower = header.lower()
     pri_match = re.search(r"\b(priority|pri)\b", lower)
     if not pri_match:
-        return {}
+        return []
     pri_start = pri_match.start()
     later_headers = [m.start() for m in re.finditer(r"\S+", header) if m.start() > pri_start]
     pri_end = later_headers[0] if later_headers else pri_start + 12
@@ -490,7 +597,7 @@ def parse_fixed_width_priority_rows(header: str, rows: list[str]) -> dict[str, f
         "snr_b", "snr_r", "priority", "notes",
     ]
     priority_after_ra = columns.index("priority") - columns.index("ra") if pepsi_table else None
-    out: dict[str, float] = {}
+    out = []
     for row in rows:
         stripped = row.strip()
         if not stripped:
@@ -501,7 +608,17 @@ def parse_fixed_width_priority_rows(header: str, rows: list[str]) -> dict[str, f
             continue
         if re.search(r"\b(calibrations|finding charts|special instructions|manifest|created)\b", stripped, re.I):
             break
-        if priority_after_ra is not None:
+        if columns[-1] in ("priority", "pri") and len(columns) in (2, 3) and "ra" not in columns:
+            fields = stripped.rsplit(None, 1)
+            if len(fields) != 2:
+                continue
+            name, priority = fields[0], priority_rank(fields[1])
+        elif columns[:2] in (["priority", "target"], ["pri", "target"]):
+            fields = stripped.split()
+            if len(fields) < 2:
+                continue
+            name, priority = fields[1], priority_rank(fields[0])
+        elif priority_after_ra is not None:
             # These PEPSI rows have variable-length names and uneven padding. RA
             # marks the start of the columns that precede the free-text notes.
             coordinates = re.search(r"\s+(?=\d{1,2}:\d{2}:\d{2}(?:\.\d+)?\s+[+-]\d{1,2}:)", stripped)
@@ -509,16 +626,16 @@ def parse_fixed_width_priority_rows(header: str, rows: list[str]) -> dict[str, f
                 continue
             name = stripped[:coordinates.start()]
             fields = stripped[coordinates.end():].split(maxsplit=priority_after_ra + 1)
-            priority = safe_float(fields[priority_after_ra]) if len(fields) > priority_after_ra else None
+            priority = priority_rank(fields[priority_after_ra]) if len(fields) > priority_after_ra else None
         else:
             name = first_table_token(stripped)
             priority_text = row[pri_start:pri_end].strip()
-            priority = safe_float(priority_text)
+            priority = priority_rank(priority_text)
             if priority is None and (not priority_text or re.fullmatch(r"[-\s]+", priority_text)):
                 priority = fallback_priority_from_row(stripped, header)
         key = normalize_target_key(name)
         if key and priority is not None:
-            out[key] = priority
+            out.append((key, priority))
     return out
 
 
@@ -560,7 +677,7 @@ def normalize_target_key(value: Any) -> str:
     return re.sub(r"[^a-z0-9]+", "", text)
 
 
-def read_readmes() -> list[dict[str, Any]]:
+def read_readmes(downloads=None) -> list[dict[str, Any]]:
     files: list[Path] = []
     root = INPUT_DIR
     for directory in [root / "Example_Readmes", *root.glob("readme_files_*")]:
@@ -574,6 +691,8 @@ def read_readmes() -> list[dict[str, Any]]:
             continue
         seen.add(path)
         readme = parse_readme(path)
+        if downloads:
+            readme["snapshotFetchedAt"] = downloads.get(path.parent.name, "")
         file_key = (readme.get("filename", "").lower(), readme.get("instrument", ""))
         if should_replace_readme(readmes_by_file.get(file_key), readme):
             readmes_by_file[file_key] = readme
@@ -587,6 +706,8 @@ def should_replace_readme(current: dict[str, Any] | None, candidate: dict[str, A
     candidate_is_example = str(candidate.get("path", "")).startswith("Example_Readmes/")
     if current_is_example != candidate_is_example:
         return current_is_example and not candidate_is_example
+    if current.get("snapshotFetchedAt", "") != candidate.get("snapshotFetchedAt", ""):
+        return candidate.get("snapshotFetchedAt", "") > current.get("snapshotFetchedAt", "")
     current_rank = source_rank(current.get("path", ""))
     candidate_rank = source_rank(candidate.get("path", ""))
     if candidate_rank != current_rank:
@@ -652,12 +773,14 @@ def scraper_row_to_target(row: dict[str, Any], instrument_hint: str, source: str
         "partner": str(partner).strip(),
         "priority": safe_float(row.get("priority")),
         "prioritySource": "osurc",
+        "osurcScore": safe_float(row.get("priority")),
         "status": "",
         "raDeg": ra_deg,
         "decDeg": dec_deg,
         "raText": deg_to_hms(ra_deg),
         "decText": deg_to_dms(dec_deg),
         "visitHours": visit,
+        "catalogVisitHours": visit,
         "haLimitHours": None,
         "notes": "",
         "readmeId": "",
@@ -674,29 +797,46 @@ def attach_readmes(targets: list[dict[str, Any]], readmes: list[dict[str, Any]])
     for readme in readmes:
         by_inst.setdefault(readme["instrument"], []).append(readme)
     for target in targets:
-        if target.get("readmeId"):
-            continue
         candidates = by_inst.get(target.get("instrument"), [])
         program = (target.get("programName") or "").lower()
         name = (target.get("targetName") or "").lower()
+        filename = Path(urlparse(target.get("readmeLink") or "").path).name.lower()
         best = None
+        best_score = 0
         for readme in candidates:
-            blob = " ".join([readme.get("filename", ""), readme.get("projectId", ""), readme.get("title", "")]).lower()
-            text_blob = (blob + " " + readme.get("text", "")).lower()
-            if program and token_match(program, blob if len(program) < 3 else text_blob):
-                best = readme
-                break
-            if name and token_match(name, text_blob):
-                best = readme
-                break
+            blob = " ".join(str(readme.get(k) or "") for k in ("filename", "projectId", "title")).lower()
+            body = readme.get("text") or ""
+            if filename and filename == readme.get("filename", "").lower():
+                score = 5
+            elif program and token_match(program, blob):
+                score = 4
+            elif target.get("readmeId") == readme["id"]:
+                score = 3
+            elif program and len(program) >= 3 and token_match(program, body):
+                score = 2
+            elif not filename and name and token_match(name, body):
+                score = 1
+            else:
+                continue
+            if score > best_score:
+                best, best_score = readme, score
         if best:
             target["readmeId"] = best["id"]
             if best.get("partner") and (not target.get("partner") or target.get("partner") == target.get("programName")):
                 target["partner"] = best["partner"]
-            readme_priority = readme_priority_for_target(target, best)
-            if readme_priority is not None:
-                target["priority"] = readme_priority
-                target["prioritySource"] = f"readme:{best.get('projectId') or best.get('filename')}"
+            if target.get("prioritySource") != "manual" and target.get("source") != "manual":
+                rank = readme_priority_for_target(target, best)
+                key = normalize_target_key(target.get("targetName"))
+                note = best.get("priorityNotes", {}).get(key)
+                if rank is not None or note:
+                    if target.get("prioritySource") == "osurc":
+                        target.setdefault("osurcScore", target.get("priority"))
+                    target["priority"] = rank
+                    target["prioritySource"] = f"readme:{best.get('projectId') or best.get('filename')}"
+                    if note:
+                        target["priorityNote"] = note
+                    else:
+                        target.pop("priorityNote", None)
         if not target.get("partner") or target.get("partner") == target.get("programName"):
             target["partner"] = derive_partner(target.get("programName"))
 
@@ -708,17 +848,11 @@ def readme_priority_for_target(target: dict[str, Any], readme: dict[str, Any]) -
     names = [
         target.get("targetName", ""),
         target.get("object", ""),
-        target.get("raText", ""),
     ]
     for name in names:
         key = normalize_target_key(name)
         if key and key in priorities:
             return safe_float(priorities[key])
-    target_key = normalize_target_key(target.get("targetName", ""))
-    if target_key:
-        for key, value in priorities.items():
-            if key and (target_key in key or key in target_key):
-                return safe_float(value)
     return None
 
 
@@ -819,24 +953,32 @@ def remap_target_references(state: dict[str, Any], old_targets: list[dict[str, A
     for target in old_targets:
         if target.get("id"):
             id_map.setdefault(target["id"], targets_by_key.get(target_identity(target), ""))
-    seen = set()
-    sequence = []
-    for entry in state.get("sequence") or []:
-        if isinstance(entry, dict) and entry.get("type") == "overhead":
-            minutes = safe_float(entry.get("minutes"))
-            if not minutes or not math.isfinite(minutes):
-                minutes = 30
-            overhead = {"type": "overhead", "minutes": max(1, minutes)}
-            if isinstance(entry.get("id"), str) and entry["id"]:
-                overhead["id"] = entry["id"]
-            sequence.append(overhead)
-            continue
-        old_id = sequence_target_id(entry)
-        target_id = id_map.get(old_id, old_id)
-        if target_id in target_ids and target_id not in seen:
-            sequence.append(target_id)
-            seen.add(target_id)
-    state["sequence"] = sequence
+
+    def remap(entries):
+        sequence = []
+        for entry in entries or []:
+            if isinstance(entry, dict) and entry.get("type") == "overhead":
+                minutes = safe_float(entry.get("minutes"))
+                if not minutes or not math.isfinite(minutes):
+                    minutes = 30
+                overhead = {"type": "overhead", "minutes": max(1, minutes)}
+                for key in ("id", "label"):
+                    if isinstance(entry.get(key), str) and entry[key]:
+                        overhead[key] = entry[key]
+                sequence.append(overhead)
+                continue
+            old_id = sequence_target_id(entry)
+            target_id = id_map.get(old_id, old_id)
+            if target_id in target_ids:
+                sequence.append(target_id)
+        return sequence
+
+    state["sequence"] = remap(state.get("sequence"))
+    for plan in state.get("plans", []):
+        plan["sequence"] = remap(plan.get("sequence"))
+    for record in state.get("observingLog", []):
+        old_id = record.get("targetId")
+        record["targetId"] = id_map.get(old_id) or old_id
     state["meta"] = state.get("meta") or {}
     meta = state["meta"]
     selected = meta.get("selectedTargetId")
@@ -852,17 +994,57 @@ def readme_identity(readme: dict[str, Any]) -> tuple[str, str]:
     )
 
 
+def annotate_snapshot(targets, rows):
+    """The catalog combines nights. Mark membership in the latest download separately."""
+    if not rows:
+        return None
+    latest = max(rows, key=target_source_rank)
+    source = latest["source"]
+    # CSV instruments from the same night belong to one download.
+    stem = source.rsplit("_", 1)[0] if source.startswith("csv:") else source
+    keys = {target_identity(t) for t in rows if t["source"] == stem
+            or (stem.startswith("csv:") and t["source"].startswith(stem + "_"))}
+    for target in targets:
+        if target.get("source", "").startswith(("csv:", "json:")):
+            target["absentFromSnapshot"] = target_identity(target) not in keys
+    return {"source": stem, "fetchedAt": latest.get("snapshotFetchedAt", "")}
+
+
+def annotate_legacy_visits(state):
+    """Compare existing corrections to their own source before a new scrape."""
+    targets = state.get("targets", [])
+    legacy = [t for t in targets if "catalogVisitHours" not in t
+              and t.get("source", "").startswith(("csv:", "json:"))]
+    if not legacy:
+        return
+    rows = read_targets_from_scraper_files()
+    sources = {(r["source"], target_identity(r)): r["visitHours"] for r in rows}
+    state["catalogSnapshot"] = annotate_snapshot(targets, rows)
+    for t in legacy:
+        key = t["source"], target_identity(t)
+        t["catalogVisitHours"] = sources.get(key)
+        if t.get("visitHours") and t["visitHours"] != sources.get(key):
+            t["visitSource"] = "legacy"
+
+
 def build_initial_state() -> dict[str, Any]:
-    readmes = read_readmes()
     # Do not silently seed the live planner from the Excel workbook.
     # The workbook parser is kept for future import support, but the default
     # observing target list should reflect OSURC scraper output only.
-    targets = merge_targets(read_targets_from_scraper_files())
+    rows = read_targets_from_scraper_files()
+    targets = merge_targets(rows)
+    snapshot = annotate_snapshot(targets, rows)
+    downloads = {
+        row["source"].replace("json:lbt_targets_", "readme_files_").removesuffix(".json"):
+        row["snapshotFetchedAt"] for row in rows if row.get("snapshotFetchedAt")
+    }
+    readmes = read_readmes(downloads)
     attach_readmes(targets, readmes)
     target_instruments = sorted({t["instrument"] for t in targets}, key=instrument_sort_key)
     instruments = sorted(set(target_instruments) | {r["instrument"] for r in readmes}, key=instrument_sort_key)
     return {
         "version": 1,
+        "catalogSnapshot": snapshot,
         "updatedAt": utc_stamp(),
         "meta": {
             "siteName": "Large Binocular Telescope",
@@ -888,25 +1070,33 @@ def carry_observer_state(new_state: dict[str, Any], old_state: dict[str, Any]) -
     for key in [
         "date", "timezone", "selectedLocalTime", "activeInstrument", "activeView",
         "sortKey", "sortDir", "atm", "activeReadmeId", "altitudeMode",
-        "sequenceStartUtc", "selectedTargetId",
+        "sequenceStartUtc", "selectedTargetId", "cutoffMode", "cutoffUtc",
+        "upAltitude", "hiddenColumns", "plotHeight", "plotsCollapsed",
     ]:
         if key in old_meta:
             new_meta[key] = old_meta[key]
 
+    for key in ("plans", "observingLog"):
+        new_state[key] = old_state.get(key, [])
     old_targets = old_state.get("targets", [])
     old_targets_by_key = {target_identity(t): t for t in old_targets}
     fresh_keys = {target_identity(t) for t in new_state["targets"]}
     queued_ids = {sequence_target_id(entry) for entry in old_state.get("sequence") or []}
+    for plan in new_state["plans"]:
+        queued_ids.update(sequence_target_id(e) for e in plan["sequence"])
     retained_targets = [
         t for t in old_targets
         if t.get("source") == "manual"
         or (target_identity(t) not in fresh_keys
             and (str(t.get("source", "")).startswith("browser-")
                  or t.get("id") in queued_ids
-                 or t.get("prioritySource") == "manual"
+                 or t.get("visitSource") or t.get("prioritySource") == "manual"
                  or t.get("status") not in (None, "", "todo")
                  or t.get("notes") or t.get("observedAt")))
     ]
+    for retained in retained_targets:
+        if retained.get("source", "").startswith(("csv:", "json:")):
+            retained["absentFromSnapshot"] = True
     for target in new_state["targets"]:
         old = old_targets_by_key.get(target_identity(target))
         if not old:
@@ -914,6 +1104,12 @@ def carry_observer_state(new_state: dict[str, Any], old_state: dict[str, Any]) -
         for key in ["status", "notes", "observedAt", "manualOrder", "readmeId"]:
             if key in old and old.get(key) not in (None, ""):
                 target[key] = old[key]
+        # A pre-upgrade state may have only the corrected value.
+        legacy = ("catalogVisitHours" not in old and old.get("visitHours")
+                  and old["visitHours"] != target.get("visitHours"))
+        if old.get("visitSource") or legacy:
+            target["visitHours"] = old["visitHours"]
+            target["visitSource"] = old.get("visitSource") or "legacy"
         if old.get("prioritySource") == "manual":
             target["priority"] = old.get("priority")
             target["prioritySource"] = "manual"
@@ -945,19 +1141,32 @@ def carry_observer_state(new_state: dict[str, Any], old_state: dict[str, Any]) -
     return new_state
 
 
-def load_state() -> dict[str, Any]:
+def load_state(*, read_only=False) -> dict[str, Any]:
     with STATE_LOCK:
         if STATE_FILE.exists():
             try:
                 state = json.loads(STATE_FILE.read_text())
+                annotate_legacy_visits(state)
+                # Existing runs carry the source text. Upgrade them without a scrape.
+                readmes = state.get("readmes", [])
+                if any("priorityNotes" not in r for r in readmes):
+                    for readme in readmes:
+                        notes = {}
+                        if readme.get("text"):
+                            readme["targetPriorities"] = extract_readme_target_priorities(readme["text"], notes)
+                        readme["priorityNotes"] = notes
+                    attach_readmes(state["targets"], readmes)
                 targets = state.get("targets", [])
                 keys = {target_identity(t) for t in targets}
                 ids = {t.get("id") for t in targets if t.get("id")}
-                if len(keys) != len(targets) or len(ids) != len(targets):
+                if not read_only and (len(keys) != len(targets) or len(ids) != len(targets)):
                     save_state(state)
                 return state
             except json.JSONDecodeError:
-                pass
+                if read_only:
+                    raise
+        if read_only:
+            raise FileNotFoundError(STATE_FILE)
         state = build_initial_state()
         save_state(state)
         return state
@@ -996,6 +1205,26 @@ def refresh_state(expected_revision: str | None = None) -> dict[str, Any] | None
     return state
 
 
+class PlannerServer(ThreadingHTTPServer):
+    """Only the backend holding the run lock can publish state or imports."""
+
+    read_only = False
+    progress_path = None
+
+    def acquire_run(self, stack, preview_if_busy):
+        self.run_stack = stack
+        if RUN_NAME:
+            self.read_only = not stack.enter_context(lock_named_run(preview_if_busy))
+
+    def current_state(self):
+        with STATE_LOCK:
+            if self.read_only:
+                # Reload after the other instance closes. Always read its last save.
+                self.acquire_run(self.run_stack, True)
+            state = load_state(read_only=self.read_only)
+            return {**state, "runName": RUN_NAME, "readOnly": self.read_only}
+
+
 class Handler(SimpleHTTPRequestHandler):
     server_version = "LBTPlanner/0.1"
 
@@ -1025,6 +1254,9 @@ class Handler(SimpleHTTPRequestHandler):
         return json.loads(self.rfile.read(length).decode("utf-8"))
 
     def require_active_run(self) -> bool:
+        if self.server.read_only:
+            self.send_json({"ok": False, "error": "Run open in another planner."}, HTTPStatus.LOCKED)
+            return False
         requested = self.headers.get("X-LBT-Run")
         if requested == (RUN_NAME or "-") or (RUN_NAME is None and requested is None):
             return True
@@ -1049,7 +1281,15 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path == "/api/state":
-            self.send_json({**load_state(), "runName": RUN_NAME})
+            self.send_json(self.server.current_state())
+            return
+        if parsed.path == "/api/scrape-progress":
+            path = self.server.progress_path
+            try:
+                progress = json.loads(path.read_text()) if path else {}
+            except (OSError, json.JSONDecodeError):
+                progress = {}
+            self.send_json(progress)
             return
         if parsed.path == "/api/rebuild":
             if not self.require_active_run():
@@ -1078,6 +1318,7 @@ class Handler(SimpleHTTPRequestHandler):
                 if not revision_matches(self.headers.get("X-LBT-State-Revision"), old_state):
                     self.send_state_conflict()
                     return
+                state.pop("readOnly", None)
                 state["revision"] = state_revision(old_state) + 1
                 save_state(state)
             self.send_json({"ok": True, "updatedAt": state["updatedAt"], "revision": state["revision"]})
@@ -1108,15 +1349,16 @@ class Handler(SimpleHTTPRequestHandler):
             sys.executable, str(SCRAPER), date,
         ]
         try:
-            result = subprocess.run(
-                command,
-                cwd=INPUT_DIR,
-                capture_output=True,
-                text=True,
-                timeout=600,
-            )
+            with TemporaryDirectory(prefix="lbt-progress-") as folder:
+                self.server.progress_path = Path(folder) / "progress.json"
+                result = subprocess.run(
+                    command, cwd=INPUT_DIR, capture_output=True, text=True, timeout=600,
+                    env={**os.environ, "LBT_PROGRESS_PATH": str(self.server.progress_path)},
+                )
         except Exception as exc:
             return {"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR
+        finally:
+            self.server.progress_path = None
 
         response = {
             "ok": result.returncode == 0,
@@ -1135,6 +1377,7 @@ def main(handler: type[Handler] = Handler) -> None:
     global ROOT, RUNS_DIR, OLD_DATA_DIR, WORKBOOK, RUN_NAME, DATA_DIR, INPUT_DIR, STATE_FILE
 
     parser = argparse.ArgumentParser()
+    parser.add_argument("--preview-if-busy", action="store_true", help="Open a locked run for inspection")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--run", metavar="NAME", type=run_name, help="create or resume a named observing run")
     parser.add_argument("--data-dir", type=Path, help="directory containing runs and reference files")
@@ -1148,9 +1391,9 @@ def main(handler: type[Handler] = Handler) -> None:
     DATA_DIR, INPUT_DIR = run_directories(RUN_NAME)
     STATE_FILE = DATA_DIR / "state.json"
 
-    run_lock = lock_named_run() if RUN_NAME else nullcontext()
-    with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as httpd, run_lock:
-        load_state()
+    with ExitStack() as stack, PlannerServer(("127.0.0.1", args.port), handler) as httpd:
+        httpd.acquire_run(stack, args.preview_if_busy)
+        load_state(read_only=httpd.read_only)
         print(f"LBT observing planner: http://127.0.0.1:{httpd.server_port}", flush=True)
         if RUN_NAME:
             print(f"Run {RUN_NAME}: {DATA_DIR}", flush=True)

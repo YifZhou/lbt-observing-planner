@@ -28,8 +28,8 @@
       </div>
     </div>
     <div class="timebar">
-      <label>Date <input id="dateInput" type="date"></label>
-      <label>Time <input id="timeInput" type="time" step="60"></label>
+      <label>Plan date <input id="dateInput" type="date"></label>
+      <label>Plan time <input id="timeInput" type="time" step="60"></label>
       <label class="sliderLabel">
         <span>Night <span id="sliderPreview" aria-hidden="true"></span></span>
         <input id="timeSlider" type="range" min="0" max="840" step="1">
@@ -37,15 +37,15 @@
       <button id="timeMinusBtn" class="iconBtn" title="Move time back 30 minutes; rolls to the previous date at midnight">-30m</button>
       <button id="timePlusBtn" class="iconBtn" title="Move time forward 30 minutes; rolls to the next date at midnight">+30m</button>
       <div class="timeReadout">
-        <span>UT</span>
+        <span>Live UT</span>
         <strong id="utTime">--</strong>
       </div>
       <div class="timeReadout">
-        <span>LBT local</span>
+        <span>Live MST</span>
         <strong id="lbtLocalTime">--</strong>
       </div>
       <div class="timeReadout">
-        <span>Observer local</span>
+        <span>Live local</span>
         <strong id="observerLocalTime">--</strong>
       </div>
       <label>Zone
@@ -57,26 +57,37 @@
         </select>
       </label>
       <button id="nowBtn" class="iconBtn" title="Use current time">Now</button>
+      <label class="check"><input id="followNow" type="checkbox"> Follow now</label>
       <button id="saveBtn" class="primaryBtn">Save</button>
     </div>
   </header>
 
+  <div id="lockedNotice" class="runNotice" hidden>
+    <span>Read-only · This run is open in another planner. Close that copy to edit here.</span>
+    <button id="retryLock">Retry editing</button>
+  </div>
+  <div id="importProgress" class="runNotice" hidden>
+    <label for="importMeter" id="importStage" role="status">Opening OSURC…</label>
+    <progress id="importMeter"></progress>
+  </div>
+  <nav class="workspaceBar" aria-label="Observing tools">
+    <div id="instrumentTabs" class="tabs"></div>
+    <div class="toolTabs">
+      <button id="targetsViewBtn">Targets</button>
+      <button id="atmViewBtn">AtmDisp</button>
+      <button id="readmesViewBtn">Readmes</button>
+    </div>
+    <button id="fitBtn">Find targets that fit</button>
+    <button id="plansBtn">Plans</button>
+    <button id="logBtn">Observing log</button>
+    <button id="togglePlots">Hide plots</button>
+    <button id="undoBtn" disabled>Undo</button>
+  </nav>
   <main class="shell">
     <aside class="sidebar">
-      <section class="panel compact">
-        <div class="panelHeader">
-          <h2>Instruments</h2>
-        </div>
-        <div id="instrumentTabs" class="tabs"></div>
-        <div class="toolTabs">
-          <button id="targetsViewBtn">Targets</button>
-          <button id="atmViewBtn">AtmDisp</button>
-          <button id="readmesViewBtn">Readmes</button>
-        </div>
-      </section>
-
       <section class="panel compact summaryPanel">
         <h2>Run</h2>
+        <label class="inline">Up above (°) <input id="upAltitude" type="number" min="0" max="90" value="30"></label>
         <div class="metrics" id="summaryCards"></div>
       </section>
 
@@ -90,13 +101,14 @@
           <h2>Data</h2>
           <input id="fileInput" type="file" accept=".json,.csv" hidden>
         </div>
+        <div id="catalogInfo" class="helpText"></div>
         <div class="dataActions">
           <button id="scrapeBtn" class="primaryBtn" title="Run the OSURC Selenium scraper for the selected date, then reload local targets and readmes.">Update from OSURC</button>
           <button id="rebuildBtn" title="Re-read existing OSURC scraper outputs and readme files.">Refresh local files</button>
-          <button id="exportStatusBtn" title="Export only target status, notes, priorities, and manual order for colleagues.">Export exchange file</button>
+          <button id="exportStatusBtn" title="Export the schedule, plans, target edits and observing log.">Export exchange file</button>
           <button id="importBtn" title="Import an exchange file from a colleague, or target CSV/JSON from the scraper.">Import file</button>
         </div>
-        <p class="helpText">Targets load from OSURC scraper outputs. Exchange files carry status, notes, priority edits, and manual ordering.</p>
+        <p class="helpText">Exchange includes plans, visit overrides, observing log, notes and status.</p>
         <pre id="scrapeLog" class="log"></pre>
       </section>
     </aside>
@@ -113,7 +125,10 @@
                 <button id="altSequenceModeBtn" type="button">Sequence</button>
               </div>
               <span id="plotQueueLabel"></span>
-              <button id="expandAltitudeBtn" class="plotExpandBtn" type="button" aria-label="Expand Altitude plot">Expand</button>
+              <div class="plotActions">
+                <button id="expandAltitudeBtn" class="plotExpandBtn" type="button" aria-label="Expand Altitude plot">Expand</button>
+                <button id="restoreAltitudeBtn" class="plotExpandBtn" type="button" title="Restore all plots" hidden>Restore</button>
+              </div>
             </div>
             <div class="altitudeChart">
               <p id="plotTargetLabel" aria-live="polite" hidden></p>
@@ -150,7 +165,10 @@
             <div class="panelHeader">
               <h2>Sky</h2>
               <span>azimuth/elevation</span>
-              <button id="expandSkyBtn" class="plotExpandBtn" type="button" aria-label="Expand Sky plot">Expand</button>
+              <div class="plotActions">
+                <button id="expandSkyBtn" class="plotExpandBtn" type="button" aria-label="Expand Sky plot">Expand</button>
+                <button id="restoreSkyBtn" class="plotExpandBtn" type="button" title="Restore all plots" hidden>Restore</button>
+              </div>
             </div>
             <div class="skyChart">
               <ul class="skyPriorityLegend" aria-label="Sky map priority colors">
@@ -168,10 +186,12 @@
           </div>
         </section>
 
+        <div id="plotDivider" role="separator" aria-orientation="horizontal" tabindex="0" aria-label="Resize plots"></div>
         <section class="panel targetPanel">
           <div class="panelHeader">
             <h2>Targets</h2>
             <span id="targetCount"></span>
+            <button id="columnsBtn">Columns</button>
           </div>
           <div class="targetFilters">
             <label>Search <input id="searchInput" type="search" autocomplete="off" spellcheck="false" placeholder="e.g. ND | UVa dec&lt;45" title="Use | between alternatives. Prefix a term with - to exclude it."></label>
@@ -179,6 +199,7 @@
               <select id="statusFilter">
                 <option value="active">Active</option>
                 <option value="all">All</option>
+                <option value="partial">Partial</option>
                 <option value="observed">Observed</option>
                 <option value="queued">Queued</option>
                 <option value="todo">Todo</option>
@@ -207,7 +228,7 @@
                 <option value="50">50</option>
               </select>
             </label>
-            <label class="check"><input id="upOnly" type="checkbox"> Up now</label>
+            <label class="check"><input id="upOnly" type="checkbox"> Up at cursor</label>
             <label class="check"><input id="hideDone" type="checkbox" checked> Hide done</label>
             <button id="clearFiltersBtn" class="iconBtn" title="Clear filters">Clear</button>
             <button id="manualTargetBtn" class="iconBtn" title="Add a target not loaded from OSURC">Manual target</button>
@@ -223,7 +244,7 @@
                   <th data-sort="programName">Program</th>
                   <th data-sort="priority">Pr</th>
                   <th data-sort="haHours">HA</th>
-                  <th data-sort="visitHours">Visit</th>
+                  <th data-sort="visitHours">Min</th>
                   <th data-sort="deltaT">&Delta;T</th>
                   <th data-sort="alt">Alt</th>
                   <th data-sort="airmass">Airmass</th>
@@ -310,20 +331,36 @@
       <section id="sequencePanel" class="panel compact">
         <div class="panelHeader">
           <h2>Sequence</h2>
-          <span class="shortcutHint"><span id="sequenceCopyStatus" role="status"></span><span>Q queue/unqueue · D done</span></span>
+          <span class="shortcutHint"><span id="sequenceCopyStatus" role="status"></span><span></span></span>
           <button id="copySequenceBtn" type="button" class="iconBtn" title="Copy target names in sequence order" disabled>Copy queue</button>
+          <button id="copyScheduleBtn">Copy schedule</button>
           <button id="clearSequenceBtn" class="iconBtn">Clear</button>
         </div>
         <div class="sequenceStartControl">
           <label><span>Start <span id="sequenceStartZone"></span></span>
-            <input id="sequenceStartInput" type="datetime-local" step="60">
+            <input id="sequenceStartInput" type="datetime-local" step="1">
+          </label>
+          <label>Cutoff
+            <select id="cutoffMode">
+              <option value="none">No cutoff</option>
+              <option value="astroDawn">Astro dawn</option>
+              <option value="nauticalDawn">Nautical dawn</option>
+              <option value="custom">Custom</option>
+            </select>
+          </label>
+          <label id="customCutoffLabel" hidden>End (display zone)
+            <input id="customCutoff" type="datetime-local">
           </label>
           <div class="sequenceStartActions">
             <button id="sequenceStartSelectedBtn" type="button">Use selected</button>
-            <button id="addOverheadBtn" type="button">+30m overhead</button>
+            <button id="scheduleBtn" type="button">Table</button>
+            <button id="addOverheadBtn" type="button">+ Overhead</button>
           </div>
         </div>
-        <canvas id="sequenceTimeline" width="360" height="160"></canvas>
+        <div id="scheduleSummary" role="status"></div>
+        <details id="timelineDetails"><summary>Timeline</summary>
+          <canvas id="sequenceTimeline" width="360" height="160"></canvas>
+        </details>
         <ol id="sequenceList" class="sequence" role="list"></ol>
       </section>
 
@@ -331,6 +368,11 @@
         <div class="panelHeader">
           <h2 id="selectedTitle">Target</h2>
           <button id="queueBtn" class="primaryBtn">Queue</button>
+        </div>
+        <div class="rowTools">
+          <label class="inline">Visit (min) <input id="targetMinutes" type="number" min="0.001" step="any"></label>
+          <button id="resetVisit">Use catalog</button>
+          <button id="recordBtn">Log visit</button>
         </div>
         <div id="selectedMeta" class="selectedMeta"></div>
         <div id="warningBadges" class="warningBadges"></div>
@@ -380,7 +422,7 @@
         <label>Priority <input id="manualPriority" type="number" step="0.1" min="0"></label>
         <label>RA <input id="manualRa" type="text" required autocomplete="off" placeholder="05:52:27.6"></label>
         <label>Dec <input id="manualDec" type="text" required autocomplete="off" placeholder="+15:53:13.8"></label>
-        <label>Visit, hr <input id="manualVisit" type="number" step="0.01" min="0"></label>
+        <label>Visit, min <input id="manualVisit" type="number" step="any" min="0"></label>
         <label>HA limit, hr <input id="manualHaLimit" type="number" step="0.1" min="0"></label>
         <label class="manualReadmeField">Readme
           <select id="manualReadme"></select>
@@ -395,6 +437,15 @@
     </form>
   </div>
 
+  <dialog id="toolsDialog">
+    <div class="panelHeader"><h2 id="toolsTitle"></h2><button id="closeTools">Close</button></div>
+    <div id="toolsBody"></div>
+  </dialog>
+  <datalist id="overheadTypes">
+    <option>Acquisition</option><option>Instrument change</option>
+    <option>Calibration</option><option>Handover</option>
+  </datalist>
   <script src="/static/app.js"></script>
+  <script src="/static/planning.js"></script>
 </body>
 </html>

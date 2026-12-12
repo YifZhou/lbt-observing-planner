@@ -16,6 +16,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from shutil import copy2
 from tempfile import TemporaryDirectory
+import os
 import re
 from collections import defaultdict
 import sys
@@ -23,6 +24,20 @@ import json
 
 SHARK_VIS = "SHARK-VIS"
 INSTRUMENTS = ("MODS", "LBC", "PEPSI", "LUCI", SHARK_VIS)
+
+
+def report_progress(stage, completed=0, total=0):
+    """Send measured work to the local planner, without changing CLI output."""
+    destination = os.environ.get("LBT_PROGRESS_PATH")
+    if not destination:
+        return
+    path = Path(destination)
+    tmp = path.with_suffix(".tmp")
+    try:
+        tmp.write_text(json.dumps({"stage": stage, "completed": completed, "total": total}))
+        tmp.replace(path)
+    except OSError:
+        pass  # Progress reporting is optional.
 
 
 class LBTTargetsExtractor:
@@ -49,6 +64,7 @@ class LBTTargetsExtractor:
         night = date(year, month, day)
         url = "https://cgi.astronomy.osu.edu/alt-cgi-bin/Queue/obsqueue.pl"
         print(f"Navigating to {url}")
+        report_progress("Connecting to OSURC")
         self.driver.get(url)
         self.wait.until(EC.presence_of_element_located((By.NAME, "year")))
         print(f"Setting date to {night} MST")
@@ -69,8 +85,11 @@ class LBTTargetsExtractor:
         targets = defaultdict(list)
         rows = table.find_elements(By.XPATH, "./tbody/tr | ./tr")[1:]
         print(f"Found {len(rows)} potential target rows")
-        for row in rows:
+        report_progress("Reading target rows", 0, len(rows))
+        for index, row in enumerate(rows, 1):
             target = self._parse_target_row(row)
+            if index % 5 == 0 or index == len(rows):
+                report_progress("Reading target rows", index, len(rows))
             if target:
                 targets[target["instrument"]].append(target)
         return dict(targets)
@@ -272,7 +291,9 @@ def download_readme_files(targets_dict, date_str, download_dir=None):
         return downloaded_files, failed_downloads
     
     # Download each readme file
-    for readme_url, (program_name, target_name, instrument) in readme_links.items():
+    for index, (readme_url, info) in enumerate(readme_links.items()):
+        program_name, target_name, instrument = info
+        report_progress("Downloading READMEs", index, len(readme_links))
         try:
             print(f"Downloading readme for {program_name}/{target_name} ({instrument})...")
             
@@ -335,6 +356,7 @@ def download_readme_files(targets_dict, date_str, download_dir=None):
                 'error': str(e)
             })
     
+    report_progress("Downloading READMEs", len(readme_links), len(readme_links))
     # Create a summary file
     summary_file = os.path.join(download_dir, "download_summary.txt")
     with open(summary_file, 'w', encoding='utf-8') as f:
@@ -493,6 +515,7 @@ def save_snapshot(targets, night, directory):
         exports.extend((path, directory / path.name) for path in stage.glob("*.csv"))
         # The catalog is the authoritative snapshot. Publish it last.
         exports.append((stage / catalog_name, directory / catalog_name))
+        report_progress("Saving catalog")
         publish_exports(exports, stage)
     print(f"Published OSURC snapshot to {directory / catalog_name}")
 
